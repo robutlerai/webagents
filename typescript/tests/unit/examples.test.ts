@@ -691,6 +691,8 @@ describe('doc snippets are generated from these files', () => {
       '  def connect(',
       '    await ws.connect(url);',
       '    const h = req.headers.host();',
+      // A path-qualified call is not the wrapper either: the Rust docs call std's TcpStream::connect.
+      '    let mut link = std::net::TcpStream::connect("127.0.0.1:7100")?;',
     ]) {
       expect(patterns.some((p) => p.test(benign)), benign).toBe(false);
     }

@@ -22,11 +22,17 @@
     "is gone and what replaced it), or a string PLANTED to prove the guard fires.",
     "Never allowlist a line that tells a reader to CALL it. Matching is on the exact",
     "stripped line, so rewording a narrative line re-raises it for review rather",
-    "than silently keeping the exemption."
+    "than silently keeping the exemption.",
+    "",
+    "The bare-call patterns skip a name reached through `.` or `::`. A method",
+    "(`ws.connect(`) or a path-qualified call (Rust `TcpStream::connect(`, C++",
+    "`Foo::host(`) is never the deleted wrapper, which was a bare import in",
+    "TypeScript and Python, neither of which has `::`. The Rust docs tripped the",
+    "unqualified form on `std::net::TcpStream::connect` (2026-11-29)."
   ],
   "patterns": [
-    "(?<![.\\w])(?<!def )(?<!async )host\\(",
-    "(?<![.\\w])(?<!def )(?<!async )connect\\(",
+    "(?<![.:\\w])(?<!def )(?<!async )host\\(",
+    "(?<![.:\\w])(?<!def )(?<!async )connect\\(",
     "webagents\\.portal\\b",
     "webagents\\.host\\b",
     "webagents\\.connect\\b",
