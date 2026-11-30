@@ -137,7 +137,12 @@ def code_login(ask: Callable[[str], str], say: Callable[[str], None] = print, ba
     token = body.get("token")
     if response.status_code >= 400 or not isinstance(token, str):
         message = body.get("message")
-        raise ValueError(message if isinstance(message, str) else f"The code was not accepted ({response.status_code}).")
+        # S-798: the portal is whichever one the user pointed the CLI at, so its sentence is printed only after the
+        # CLI's clean() (escape sequences, control and direction characters removed), as the device sign-in does.
+        from ..agent_command import clean
+
+        said = clean(message, 300) if isinstance(message, str) else ""
+        raise ValueError(said or f"The code was not accepted ({response.status_code}).")
     username = body.get("username") if isinstance(body.get("username"), str) else ""
     get_state().set_credentials(
         access_token=token,

@@ -76,3 +76,16 @@ def test_no_code_entered_stops_before_any_request(state):
 
     with pytest.raises(ValueError, match="No code entered."):
         auth.code_login(ask=lambda _q: "  ", say=lambda _l: None, base="https://portal.example", post=post)
+
+
+def test_a_portal_message_is_cleaned_before_it_is_printed(state):
+    """S-798: a portal the user pointed the CLI at cannot write terminal escape sequences through its refusal."""
+
+    def post(_url, _payload):
+        return _Answer(400, {"message": "Bad code\x1b[2J\x1b]0;owned\x07 \u202eevil"})
+
+    with pytest.raises(ValueError) as err:
+        auth.code_login(ask=lambda _q: "ABCD-EFGH", say=lambda _l: None, base="https://portal.example", post=post)
+    text = str(err.value)
+    assert "\x1b" not in text and "\x07" not in text and "\u202e" not in text
+    assert text.startswith("Bad code")
