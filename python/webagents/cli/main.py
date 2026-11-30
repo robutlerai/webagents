@@ -48,7 +48,7 @@ from .help_format import CommanderCommand, commander_group
 #: The TypeScript CLI's command order (`program.command(...)` in index.ts), which
 #: `webagents -h` lists them in; `test_cli_parity.py` holds the two together.
 COMMAND_ORDER = (
-    "chat", "connect", "serve", "daemon", "mcp", "cron", "conversations", "acp", "login", "logout", "whoami", "budget", "cas", "link", "unlink",
+    "chat", "connect", "serve", "daemon", "mcp", "cron", "conversations", "acp", "login", "logout", "whoami", "budget", "cas", "lib", "link", "unlink",
     "doctor", "models", "skills", "templates", "config", "init", "publish", "secrets", "sandbox",
 )
 
@@ -63,7 +63,7 @@ HELP_GROUPS = (
     ("Chat:", ("chat",)),
     ("Build:", ("init", "skills", "mcp", "cron", "doctor")),
     ("Run:", ("serve", "daemon", "acp")),
-    ("Robutler:", ("login", "logout", "whoami", "publish", "link", "unlink", "budget", "cas")),
+    ("Robutler:", ("login", "logout", "whoami", "publish", "link", "unlink", "budget", "cas", "lib")),
     ("This machine:", ("conversations", "secrets", "models", "sandbox", "config", "help")),
 )
 
@@ -564,6 +564,45 @@ def cas(
         raise typer.Exit(1)
     if json_out:
         emit({"result": result})
+
+
+lib_app = typer.Typer(help="Third-party libraries apps can pin: add", no_args_is_help=True, cls=commander_group())
+app.add_typer(lib_app, name="lib")
+
+
+@lib_app.command("add", cls=CommanderCommand)
+def lib_add(
+    ctx: typer.Context,
+    specs: Optional[List[str]] = typer.Argument(None, help="<package>@<exact version>, one or more"),
+    from_file: Optional[str] = typer.Option(None, "--from", metavar="<file>", help='Add every "npm:" pin in this widget.json'),
+    integrity: Optional[str] = typer.Option(None, "--integrity", metavar="<sha512>", help="The sha512 from a lockfile, as a second check (one package only)"),
+) -> None:
+    """Add npm packages (exact versions) as libraries, or every npm pin of an app with --from widget.json"""
+    from .config_store import resolve_platform_url
+    from .credentials import get_token
+    from .lib_command import LibAddIo, run_lib_add, urllib_post
+    from .output import emit, fail
+
+    json_out = _json_enabled(ctx)
+    base_url, _ = resolve_platform_url()
+
+    def out(line: str) -> None:
+        if not json_out:
+            print(line)
+
+    def err(line: str) -> None:
+        if not json_out:
+            print(line, file=sys.stderr)
+
+    io = LibAddIo(out=out, err=err, read_file=lambda p: Path(p).read_text(encoding="utf-8"))
+    ok = run_lib_add(urllib_post, base_url, get_token(), list(specs or []), from_file, integrity, io)
+    if json_out:
+        if not ok:
+            fail("lib_add_refused", "; ".join(f"{r.spec}: {r.message or r.error}" for r in io.results if not r.ok) or "nothing was added")
+        emit({"results": [r.as_json() for r in io.results]})
+        return
+    if not ok:
+        raise typer.Exit(1)
 
 
 @app.command("link", cls=CommanderCommand)

@@ -330,6 +330,55 @@ describe('app push', () => {
     expect(draft.files.has('tools/data.js')).toBe(true);
   });
 
+  it('adds the npm packages widget.json pins before the push, and stops before any file is sent when one is refused', async () => {
+    const cwd = appFolder();
+    fs.writeFileSync(path.join(cwd, 'app', 'widget.json'), JSON.stringify({ name: 'p', libs: { littlejsengine: 'npm:littlejsengine@1.31.0', shared: 'release/2' } }));
+    routes['POST /api/libraries/vendor'] = (req) => ({ status: 201, body: { ok: true, status: 'released', root: 'a'.repeat(64), pin: `npm:${(req.body as { spec: string }).spec}` } });
+    const draft = fakeDraft();
+    const r = await run(['push'], { cwd, openDraft: async () => draft });
+    expect(r.code).toBe(0);
+    const asked = seen.filter((x) => x.url === '/api/libraries/vendor');
+    expect(asked.map((x) => x.body)).toEqual([{ spec: 'littlejsengine@1.31.0' }]);
+    expect(asked[0].authorization).toMatch(/^Bearer /);
+    expect(r.out).toContain('  library littlejsengine@1.31.0: added');
+    expect(draft.commits).toBe(1);
+
+    routes['POST /api/libraries/vendor'] = () => ({ status: 422, body: { error: 'refused', message: 'the licence GPL-3.0-only is not on the allowlist' } });
+    const refusedDraft = fakeDraft();
+    const no = await run(['push'], { cwd, openDraft: async () => refusedDraft });
+    expect(no.code).toBe(1);
+    expect(no.err.join('\n')).toContain('littlejsengine@1.31.0  not added: the licence GPL-3.0-only is not on the allowlist');
+    expect(no.err.join('\n')).toContain('--no-libs');
+    expect(refusedDraft.files.size).toBe(0);
+    expect(refusedDraft.commits).toBe(0);
+
+    seen.length = 0;
+    const skip = await run(['push', '--no-libs'], { cwd, openDraft: async () => refusedDraft });
+    expect(skip.code).toBe(0);
+    expect(seen.some((x) => x.url === '/api/libraries/vendor')).toBe(false);
+    expect(refusedDraft.commits).toBe(1);
+  });
+
+  it('a dry run lists the pinned packages and adds none', async () => {
+    const cwd = appFolder();
+    fs.writeFileSync(path.join(cwd, 'app', 'widget.json'), JSON.stringify({ name: 'p', libs: { littlejsengine: 'npm:littlejsengine@1.31.0' } }));
+    const r = await run(['push', '--dry-run'], { cwd, openDraft: async () => fakeDraft() });
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('  library littlejsengine@1.31.0 (added before the push if it is not there yet)');
+    expect(seen.some((x) => x.url === '/api/libraries/vendor')).toBe(false);
+  });
+
+  it('a push refused for a missing declared file adds no library', async () => {
+    const cwd = appFolder();
+    fs.writeFileSync(path.join(cwd, 'app', 'widget.json'), JSON.stringify({ name: 'p', libs: { littlejsengine: 'npm:littlejsengine@1.31.0' }, tools: [{ name: 'd', _meta: { robutler: { file: 'tools/data.js' } } }] }));
+    routes['POST /api/libraries/vendor'] = () => ({ status: 201, body: { ok: true, status: 'released' } });
+    const draft = fakeDraft({ 'tools/data.js': 'fn' });
+    const r = await run(['push'], { cwd, openDraft: async () => draft });
+    expect(r.code).toBe(1);
+    expect(r.err[0]).toContain('widget.json names tools/data.js');
+    expect(seen.some((x) => x.url === '/api/libraries/vendor')).toBe(false);
+  });
+
   it('refuses a folder with no widget.json and a symbolic link', async () => {
     const cwd = appFolder();
     expect((await run(['push', '.'], { cwd })).err[0]).toContain('no widget.json');

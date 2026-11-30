@@ -33,6 +33,7 @@ Options:
   robutler app <command> ...         Your apps: create, link, push, status, release, hooks, secrets, logs, token
   robutler agent <command> ...       Sign a device in as an agent: login, logout, devices
   robutler cas <command> ...         Project files: ls, cat, mounts, mount, unmount, update
+  robutler lib add <pkg>@<version>   Add an npm package as a library apps can pin (--from widget.json for all)
 
 For the full command surface, use `webagents`.
 """
@@ -42,7 +43,7 @@ For the full command surface, use `webagents`.
 RobutlerCommand = Union[Tuple[str], Tuple[str, str], Tuple[str, List[str]]]
 
 #: The main CLI's commands `robutler` offers under their own names.
-_PASSED_THROUGH = frozenset({"cas", "login", "logout", "whoami"})
+_PASSED_THROUGH = frozenset({"cas", "lib", "login", "logout", "whoami"})
 
 #: What `robutler app` answers here. The app commands are the Node package's.
 APP_ELSEWHERE = "The app commands are in the Node package: run `npm install -g robutler`, then `robutler app --help`."

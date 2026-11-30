@@ -850,6 +850,36 @@ program
     }
   });
 
+const libCmd = program.command('lib').description('Third-party libraries apps can pin: add');
+libCmd
+  .command('add')
+  .description('Add npm packages (exact versions) as libraries, or every npm pin of an app with --from widget.json')
+  .argument('[specs...]', '<package>@<exact version>, one or more')
+  .option('--from <file>', 'Add every "npm:" pin in this widget.json')
+  .option('--integrity <sha512>', 'The sha512 from a lockfile, as a second check (one package only)')
+  .action(async (specs: string[], options: { from?: string; integrity?: string }) => {
+    const [{ runLibAdd }, { getToken }, { jsonEnabled, emit, fail }, fs] = await Promise.all([
+      import('./lib-command.js'),
+      import('./credentials.js'),
+      import('./output.js'),
+      import('node:fs'),
+    ]);
+    const [baseUrl] = resolvePlatformUrl();
+    const token = await getToken().catch(() => null);
+    const json = jsonEnabled(program);
+    const { results, ok } = await runLibAdd((url, init) => fetch(url, init), baseUrl, token, specs ?? [], options, {
+      out: (line) => (json ? undefined : console.log(line)),
+      err: (line) => (json ? undefined : console.error(line)),
+      readFile: (p) => fs.readFileSync(p, 'utf-8'),
+    });
+    if (json) {
+      if (!ok) fail('lib_add_refused', results.filter((r) => !r.ok).map((r) => `${r.spec}: ${r.message ?? r.error}`).join('; ') || 'nothing was added');
+      else emit({ results });
+      return;
+    }
+    if (!ok) process.exit(1);
+  });
+
 program
   .command('link')
   .description('Link this folder to one of your agents on Robutler')
@@ -1555,7 +1585,7 @@ const HELP_GROUPS: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['Chat:', ['chat']],
   ['Build:', ['init', 'skills', 'mcp', 'cron', 'doctor']],
   ['Run:', ['serve', 'daemon', 'acp']],
-  ['Robutler:', ['login', 'logout', 'whoami', 'publish', 'link', 'unlink', 'budget', 'cas']],
+  ['Robutler:', ['login', 'logout', 'whoami', 'publish', 'link', 'unlink', 'budget', 'cas', 'lib']],
   ['This machine:', ['conversations', 'secrets', 'models', 'sandbox', 'config', 'help']],
 ];
 {

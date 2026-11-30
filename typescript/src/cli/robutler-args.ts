@@ -30,6 +30,7 @@ Options:
   robutler app <command> ...         Your apps: create, link, push, status, release, hooks, secrets, logs, token
   robutler agent <command> ...       Sign a device in as an agent: login, logout, devices
   robutler cas <command> ...         Project files: ls, cat, mounts, mount, unmount, update
+  robutler lib add <pkg>@<version>   Add an npm package as a library apps can pin (--from widget.json for all)
 
 For the full command surface, use \`webagents\`.
 `;
@@ -47,7 +48,7 @@ export type RobutlerCommand =
   | { kind: 'agent'; argv: string[] };
 
 /** The main CLI's commands `robutler` offers under their own names. */
-const PASSED_THROUGH: ReadonlySet<string> = new Set(['cas', 'login', 'logout', 'whoami']);
+const PASSED_THROUGH: ReadonlySet<string> = new Set(['cas', 'lib', 'login', 'logout', 'whoami']);
 
 /** What `robutler <argv>` means. Refuses what it does not know, rather than ignoring it. */
 export function robutlerCommand(argv: string[]): RobutlerCommand {

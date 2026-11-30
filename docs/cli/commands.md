@@ -93,7 +93,11 @@ webagents cas mount <project> --pdk sky130A   # mount a published PDK at pdk/sky
 git clone casfs://<project>         # a project as a git repository (git-remote-casfs); pushes land on your own branch
 robutler app <command>              # your apps: create, link, push, status, release, hooks, secrets, logs, token (see Apps)
 robutler agent login <@agent|id>    # sign this device in as one of your agents; also logout, devices (see Sign a device in)
+webagents lib add littlejsengine@1.31.0   # add an npm package (exact version) as a library apps can pin
+webagents lib add --from widget.json      # every "npm:" pin an app declares; exits non-zero if any is refused
 ```
+
+`lib add` asks the platform to fetch the package from the npm registry and check it (the registry's sha512, an allowed licence, size limits) before it becomes a library. A version already added answers at once. `robutler app push` does the same for the app's `widget.json` before it sends any file. In CI, sign in with a platform key in `WEBAGENTS_TOKEN`.
 
 See [Publish](./deploy.md), [Sign a device in](./agent-login.md) and [Project Files](../api/casfs.md).
 

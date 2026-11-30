@@ -5,7 +5,9 @@
  *   app use <app id>                          bind this folder to an app that already exists
  *   app link <owner/repo> [--branch <b>] [--path <dir>] [--no-follow]
  *                                             connect the app's source repository (finished in the browser)
- *   app push [dir] [--dry-run] [--keep-extra] copy the served files into the app's draft
+ *   app push [dir] [--dry-run] [--keep-extra] [--no-libs]
+ *                                             add the npm packages widget.json pins, then copy the
+ *                                             served files into the app's draft
  *   app status                                the draft, the release and the repository link
  *   app release [--ref <tag>] [--expect-commit <sha>] [--accept-security <hash>] [--dry-run]
  *   app release --ci --ref <tag> --expect-commit <sha>
@@ -56,6 +58,7 @@ import {
   repoSourcePath,
   writeBinding,
 } from './app-api';
+import { addLib, describeLibResult, npmPinsOf, type LibAddResult } from './lib-command';
 
 export const APP_USAGE = `robutler app - your apps on Robutler
 
@@ -66,7 +69,7 @@ Commands:
   create <name>                 Make a new private app and bind this folder to it
   use <app id>                  Bind this folder to an app that already exists
   link <owner/repo>             Connect the app's source repository (finished in your browser)
-  push [dir]                    Copy the served files into the app's draft
+  push [dir]                    Add the npm packages widget.json pins, then copy the served files into the draft
   status                        Show the draft, the release and the repository link
   release                       Release the draft, or a tag of the linked repository
   hooks run <up|down|post>      Run one of the app's release hooks now
@@ -86,7 +89,7 @@ Options:
 
   create:   --template <name>
   link:     --branch <name>  --path <dir>  --no-follow
-  push:     --dry-run  --keep-extra
+  push:     --dry-run  --keep-extra  --no-libs
   release:  --ref <tag>  --expect-commit <sha>  --accept-security <hash>  --dry-run
             --ci (uses ROBUTLER_RELEASE_TOKEN; needs --ref and --expect-commit)
   secrets:  --function <name>  --agent <id>
@@ -130,7 +133,7 @@ export interface AppDeps {
 const VALUE_FLAGS = new Set([
   '--app', '--template', '--branch', '--path', '--ref', '--expect-commit', '--accept-security', '--function', '--agent', '--limit', '--name', '--days',
 ]);
-const BOOL_FLAGS = new Set(['--json', '--dry-run', '--keep-extra', '--no-follow', '--ci', '--all-apps']);
+const BOOL_FLAGS = new Set(['--json', '--dry-run', '--keep-extra', '--no-follow', '--ci', '--all-apps', '--no-libs']);
 
 interface Parsed {
   words: string[];
@@ -487,6 +490,10 @@ async function push(ctx: Ctx, words: string[]): Promise<unknown> {
         `Put the file${wouldBreak.length === 1 ? '' : 's'} back (\`robutler cas cat ${app.id}:<file>\`), remove ${wouldBreak.length === 1 ? 'it' : 'them'} from widget.json, or push with --keep-extra.`,
       );
     }
+    // The npm packages widget.json pins are added next (portal POST /api/libraries/vendor, the same request as
+    // `robutler lib add`), after the checks above and before any file is written, so the pushed draft's pins resolve.
+    // A refused package stops the push with nothing sent: the app would load without it. `--no-libs` pushes anyway.
+    const libs = ctx.flags.get('--no-libs') === true ? null : await addPinnedLibs(ctx, dir, dryRun);
     const written: string[] = [];
     let unchanged = 0;
     for (const [rel, abs] of local) {
@@ -517,10 +524,41 @@ async function push(ctx: Ctx, words: string[]): Promise<unknown> {
     // rename is printed. A portal without the route, or one that fails, leaves the push as it was.
     const renamed = !dryRun && changed ? await syncDraftName(ctx, app.id) : null;
     if (renamed) ctx.say(`name: ${renamed.from} -> ${renamed.to}`);
-    return { app: app.id, dryRun, written, removed, unchanged, draft: text(head, 64) || null, ...(renamed ? { renamed } : {}) };
+    return { app: app.id, dryRun, written, removed, unchanged, draft: text(head, 64) || null, ...(renamed ? { renamed } : {}), ...(libs && libs.length ? { libs } : {}) };
   } catch (error) {
     throw draftError(error, ctx);
   }
+}
+
+async function addPinnedLibs(ctx: Ctx, dir: string, dryRun: boolean): Promise<LibAddResult[]> {
+  let manifest: unknown;
+  try {
+    manifest = JSON.parse(fs.readFileSync(path.join(dir, 'widget.json'), 'utf-8'));
+  } catch {
+    // An unreadable widget.json is the portal's to refuse on the push; nothing to add from it here.
+    return [];
+  }
+  const { specs } = npmPinsOf(manifest);
+  if (!specs.length) return [];
+  if (dryRun) {
+    for (const s of specs) ctx.say(`  library ${s} (added before the push if it is not there yet)`);
+    return [];
+  }
+  const results: LibAddResult[] = [];
+  for (const s of specs) {
+    const r = await addLib((url, init) => (ctx.deps.fetch ?? fetch)(url, init), ctx.deps.baseUrl, ctx.deps.token, s);
+    results.push(r);
+    if (r.ok) ctx.say(`  library ${s}: ${r.status === 'released' ? 'added' : 'already added'}`);
+  }
+  const refused = results.filter((r) => !r.ok);
+  if (refused.length) {
+    throw new AppCliError(
+      'library_refused',
+      refused.map((r) => describeLibResult(r)).join('\n'),
+      'Nothing was pushed. Fix the pin in widget.json, or push without adding libraries: robutler app push --no-libs.',
+    );
+  }
+  return results;
 }
 
 async function syncDraftName(ctx: Ctx, appId: string): Promise<{ from: string; to: string } | null> {
