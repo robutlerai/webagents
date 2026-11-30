@@ -95,9 +95,13 @@ robutler app <command>              # your apps: create, link, push, status, rel
 robutler agent login <@agent|id>    # sign this device in as one of your agents; also logout, devices (see Sign a device in)
 webagents lib add littlejsengine@1.31.0   # add an npm package (exact version) as a library apps can pin
 webagents lib add --from widget.json      # every "npm:" pin an app declares; exits non-zero if any is refused
+robutler lib push shared --ref v1.2.0     # read a tag of a platform library's repository as a release would; writes nothing
+robutler lib release shared --ref v1.2.0 --expect-commit <sha>   # release that tag (platform admins)
 ```
 
 `lib add` asks the platform to fetch the package from the npm registry and check it (the registry's sha512, an allowed licence, size limits) before it becomes a library. A version already added answers at once. `robutler app push` does the same for the app's `widget.json` before it sends any file. In CI, sign in with a platform key in `WEBAGENTS_TOKEN`.
+
+`lib push` and `lib release` (the npm package's CLI) are for the platform's own libraries, which are released from a version tag of their repository. The platform reads the tag itself; the command never sends files. `push` shows the commit, the files, the peers (each must already be served) and the root, and writes nothing. `release` shows the same, then releases exactly that commit. A release moves forward only: a tag that is not newer than the ones the library was released from is refused. Only a person signed in with `robutler login` can run them, and the platform accepts them only from its admins. A tag pushed to the library's repository releases it the same way from CI.
 
 See [Publish](./deploy.md), [Sign a device in](./agent-login.md) and [Project Files](../api/casfs.md).
 

@@ -850,7 +850,7 @@ program
     }
   });
 
-const libCmd = program.command('lib').description('Third-party libraries apps can pin: add');
+const libCmd = program.command('lib').description('Libraries apps can pin: add npm packages; push and release a platform library');
 libCmd
   .command('add')
   .description('Add npm packages (exact versions) as libraries, or every npm pin of an app with --from widget.json')
@@ -879,6 +879,34 @@ libCmd
     }
     if (!ok) process.exit(1);
   });
+
+/** `lib push` and `lib release`: the same run, `lib-release-command.ts`. */
+async function runLibReleaseCommand(command: 'push' | 'release', name: string | undefined, options: { ref?: string; expectCommit?: string; dryRun?: boolean }): Promise<void> {
+  const [{ runLibRelease }, { getToken }, { jsonEnabled }] = await Promise.all([import('./lib-release-command.js'), import('./credentials.js'), import('./output.js')]);
+  const [baseUrl] = resolvePlatformUrl();
+  const token = await getToken().catch(() => null);
+  const code = await runLibRelease(
+    { command, name, ref: options.ref, expectCommit: options.expectCommit, dryRun: options.dryRun, json: jsonEnabled(program) },
+    { baseUrl, token, out: (line) => process.stdout.write(`${line}\n`), err: (line) => process.stderr.write(`${line}\n`) },
+  );
+  if (code !== 0) process.exit(code);
+}
+
+libCmd
+  .command('push')
+  .description("Read a tag of a platform library's repository as a release would, and show what it holds (writes nothing)")
+  .argument('<name>', 'The library, for example shared')
+  .option('--ref <tag>', 'The version tag, for example v1.2.0')
+  .action(async (name: string, options: { ref?: string }) => runLibReleaseCommand('push', name, options));
+
+libCmd
+  .command('release')
+  .description("Release a tag of a platform library's repository as the library's next release (platform admins)")
+  .argument('<name>', 'The library, for example shared')
+  .option('--ref <tag>', 'The version tag, for example v1.2.0')
+  .option('--expect-commit <sha>', 'The commit `lib push` showed; the release is refused if the tag names another')
+  .option('--dry-run', 'Show what would be released and stop')
+  .action(async (name: string, options: { ref?: string; expectCommit?: string; dryRun?: boolean }) => runLibReleaseCommand('release', name, options));
 
 program
   .command('link')
