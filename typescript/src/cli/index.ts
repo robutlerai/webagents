@@ -712,7 +712,7 @@ program
     // key means a stolen credential file is bounded in both time and scope.
     // Falls back to the pasted key only if the portal returned no token, which
     // a 2xx without a parseable body can do.
-    const { setToken } = await import('./credentials.js');
+    const { setToken, tokenFileNote } = await import('./credentials.js');
     const backend = await setToken(result.accessToken ?? token);
 
     // THE TOKEN AND THE PORTAL HAVE TO STAY TOGETHER. An explicit `--url` used
@@ -736,12 +736,16 @@ program
     }
 
     console.log(
-      `Authenticated${result.username ? ` as @${result.username}` : ''} on ${portalUrl}.`,
+      `Signed in${result.username ? ` as @${result.username}` : ''} on ${portalUrl}.`,
     );
+    // One calm line on where the sign-in lives. When the machine's keychain is locked or absent the token goes to a
+    // file only this user can read; that is the designed fallback, not a failure, so it is said as a fact.
+    const note = backend === 'file' ? tokenFileNote() : null;
     console.log(
       backend === 'keystore'
-        ? 'Token stored in your OS keystore.'
-        : 'No OS keystore here; token stored in an owner-only file (0600).',
+        ? 'Your sign-in is saved in the system keychain.'
+        : `Your sign-in is saved in ${note?.path || 'an owner-only file'}, readable only by you` +
+            (note?.keystoreRefused ? ` (the system keychain is locked: ${note.keystoreRefused}).` : ' (this machine has no system keychain).'),
     );
   });
 

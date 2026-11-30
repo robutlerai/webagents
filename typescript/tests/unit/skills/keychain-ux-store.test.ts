@@ -623,7 +623,7 @@ describe('a keystore that refuses (a locked Secret Service)', () => {
     const dir = tempDir('wa-kx-locked-');
     const file = path.join(dir, 'secrets', 'cli.json');
     const keychain = new kx.KeychainAccess({ Entry: LockedEntry }, 'cli', path.join(dir, 'secrets'), { mac: null });
-    const store = new SecretStore({ namespace: 'cli', keyring: { Entry: LockedEntry } as never, unavailableReason: 'plain', filePath: file, quiet: true, keychain });
+    const store = new SecretStore({ namespace: 'cli', keyring: { Entry: LockedEntry } as never, unavailableReason: 'plain', filePath: file, quiet: false, keychain });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       expect(await store.set('platform_token', DUMMY)).toBe('file');
@@ -635,6 +635,26 @@ describe('a keystore that refuses (a locked Secret Service)', () => {
     }
     expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ platform_token: DUMMY });
     if (process.platform !== 'win32') expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(await store.get('platform_token')).toBe(DUMMY);
+  });
+
+  it('a quiet store prints nothing at the write and hands the reason to its caller, never the value', async () => {
+    // `webagents login` opens the store quiet and says this itself (2026-11-30): the warning printed under quiet made
+    // a sign-in that worked read like a failure.
+    const dir = tempDir('wa-kx-locked-');
+    const file = path.join(dir, 'secrets', 'cli.json');
+    const keychain = new kx.KeychainAccess({ Entry: LockedEntry }, 'cli', path.join(dir, 'secrets'), { mac: null });
+    const store = new SecretStore({ namespace: 'cli', keyring: { Entry: LockedEntry } as never, unavailableReason: 'plain', filePath: file, quiet: true, keychain });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(await store.set('platform_token', DUMMY)).toBe('file');
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+    const note = store.lastWriteFallback();
+    expect(note).toEqual({ name: 'platform_token', reason: LOCKED, path: file });
+    expect(JSON.stringify(note)).not.toContain(DUMMY);
     expect(await store.get('platform_token')).toBe(DUMMY);
   });
 

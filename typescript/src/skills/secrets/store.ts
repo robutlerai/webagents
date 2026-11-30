@@ -343,6 +343,14 @@ export class SecretStore implements SecretStoreLike {
   }
 
   /** Where a value would go right now, and why. */
+  /** The last write that a present keystore refused, so it went to the file: which name, why, where. Never the value. */
+  private writeFallback: { name: string; reason: string; path: string } | null = null;
+
+  /** See `writeFallback`. For a quiet caller that reports the fallback itself (`webagents login`). */
+  lastWriteFallback(): { name: string; reason: string; path: string } | null {
+    return this.writeFallback;
+  }
+
   status(): SecretBackendStatus {
     if (this.keyring) {
       return { backend: 'keystore', keystore: true, namespace: this.namespace, service: serviceKey(this.namespace) };
@@ -462,11 +470,23 @@ export class SecretStore implements SecretStoreLike {
         // written to the 0600 fallback file instead, with the reason, so a
         // sign-in the person just approved is not lost to an uncaught error.
         // `get` reads that copy back; `delete` sweeps both backends.
-        const reason = error instanceof Error ? error.message : String(error);
-        console.warn(
-          `[webagents] the OS keystore refused to store secret "${name}" (${reason}); ` +
-            `wrote it as PLAINTEXT to ${this.filePath} instead`,
-        );
+        //
+        // QUIET IS HONOURED HERE TOO (2026-11-30). This warning used to print
+        // even under `quiet`, so `webagents login` on a headless Linux box
+        // printed a multi-line "refused ... PLAINTEXT ... Caused by" block
+        // before "Authenticated as", and a sign-in that WORKED read like a
+        // failure. A quiet caller now reads the reason from
+        // `lastWriteFallback()` and says it in its own words; a store that is
+        // not quiet still warns at the write, as before.
+        const full = error instanceof Error ? error.message : String(error);
+        const reason = full.split('\n')[0].trim() || full;
+        this.writeFallback = { name, reason, path: this.filePath };
+        if (!this.quiet) {
+          console.warn(
+            `[webagents] the OS keystore refused to store secret "${name}" (${reason}); ` +
+              `wrote it as PLAINTEXT to ${this.filePath} instead`,
+          );
+        }
         const map = await this.readFileMap();
         map[name] = value;
         await this.writeFileMap(map);

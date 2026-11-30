@@ -95,7 +95,21 @@ export async function setToken(token: string, profile?: string): Promise<'keysto
   const s = await store(profile);
   // `set` returns the backend the value actually landed in, which is the
   // honest answer rather than what was probed for at open.
-  return s.set(TOKEN_KEY, token);
+  const backend = await s.set(TOKEN_KEY, token);
+  const refused = s.lastWriteFallback();
+  lastTokenFile = backend === 'file' ? { path: refused?.path ?? s.status().path ?? '', keystoreRefused: refused?.reason ?? null } : null;
+  return backend;
+}
+
+/**
+ * Where the last `setToken` put the token when it went to the owner-only file, and, when a keystore was present but
+ * refused the write (a locked Linux Secret Service), why. The store is opened quiet, so `login` says this once, in
+ * plain words, after "Signed in" (2026-11-30: the store's own warning made a working sign-in read like a failure).
+ */
+let lastTokenFile: { path: string; keystoreRefused: string | null } | null = null;
+
+export function tokenFileNote(): { path: string; keystoreRefused: string | null } | null {
+  return lastTokenFile;
 }
 
 /** Old `webagents:` items the last `clearToken` left, for `logout` to name (keychain-ux). */
