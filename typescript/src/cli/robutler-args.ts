@@ -45,7 +45,9 @@ export type RobutlerCommand =
   /** `robutler app ...`: these are the arguments after `app`, run by `app-command.ts`. */
   | { kind: 'app'; argv: string[] }
   /** `robutler agent ...`: these are the arguments after `agent`, run by `agent-command.ts`. */
-  | { kind: 'agent'; argv: string[] };
+  | { kind: 'agent'; argv: string[] }
+  /** `robutler package ...`: these are the arguments after `package`, run by `package-command.ts`. */
+  | { kind: 'package'; argv: string[] };
 
 /** The main CLI's commands `robutler` offers under their own names. */
 const PASSED_THROUGH: ReadonlySet<string> = new Set(['cas', 'lib', 'login', 'logout', 'whoami']);
@@ -56,6 +58,8 @@ export function robutlerCommand(argv: string[]): RobutlerCommand {
   if (argv[0] === 'app') return { kind: 'app', argv: argv.slice(1) };
   // `robutler agent ...` too: signing a device in as an agent.
   if (argv[0] === 'agent') return { kind: 'agent', argv: argv.slice(1) };
+  // `robutler package ...`: one set of verbs for apps and libraries, which runs the kind's own command.
+  if (argv[0] === 'package') return { kind: 'package', argv: argv.slice(1) };
   // `robutler cas ...` and the sign-in commands are the main CLI's, as they are.
   if (argv[0] !== undefined && PASSED_THROUGH.has(argv[0])) return { kind: 'run', argv };
   let agent = 'robutler';

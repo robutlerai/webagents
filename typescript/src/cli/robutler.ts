@@ -31,9 +31,8 @@ import { USAGE, robutlerCommand } from './robutler-args.js';
  * CLI is pointed at, the stored sign-in (or `WEBAGENTS_TOKEN`), the browser,
  * standard input for a secret's value, and the app's draft as a project.
  */
-async function runAppCommand(argv: string[]): Promise<number> {
-  const [{ runApp }, { resolvePlatformUrl }, { getToken }, { openInBrowser }, { promptSecret }] = await Promise.all([
-    import('./app-command.js'),
+async function appDeps(): Promise<import('./app-command.js').AppDeps> {
+  const [{ resolvePlatformUrl }, { getToken }, { openInBrowser }, { promptSecret }] = await Promise.all([
     import('./config-store.js'),
     import('./credentials.js'),
     import('./browser-login.js'),
@@ -41,7 +40,7 @@ async function runAppCommand(argv: string[]): Promise<number> {
   ]);
   const [baseUrl] = resolvePlatformUrl();
   const token = await getToken().catch(() => null);
-  return runApp(argv, {
+  return {
     cwd: process.cwd(),
     env: process.env,
     baseUrl,
@@ -60,7 +59,21 @@ async function runAppCommand(argv: string[]): Promise<number> {
       const [{ CasFs }, { DirChunkCache }] = await Promise.all([import('../casfs/index.js'), import('../casfs/local.js')]);
       return CasFs.platform({ baseUrl, token, cache: new DirChunkCache() }).open(appId);
     },
-  });
+  };
+}
+
+async function runAppCommand(argv: string[]): Promise<number> {
+  const { runApp } = await import('./app-command.js');
+  return runApp(argv, await appDeps());
+}
+
+/**
+ * `robutler package ...`: the same machine as `robutler app` (an app's verbs run `app-command.ts` itself), and the
+ * library commands for a library.
+ */
+async function runPackageCommand(argv: string[]): Promise<number> {
+  const { runPackage } = await import('./package-command.js');
+  return runPackage(argv, await appDeps());
 }
 
 /**
@@ -111,6 +124,9 @@ async function main(): Promise<void> {
   }
   if (command.kind === 'agent') {
     process.exit(await runAgentCommand(command.argv));
+  }
+  if (command.kind === 'package') {
+    process.exit(await runPackageCommand(command.argv));
   }
   process.argv = [process.argv[0], process.argv[1], ...command.argv];
   await import('./index.js');

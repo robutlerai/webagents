@@ -854,7 +854,7 @@ program
     }
   });
 
-const libCmd = program.command('lib').description('Libraries apps can pin: add npm packages; push and release a platform library');
+const libCmd = program.command('lib').description('Libraries apps can pin: add npm packages; create, link, release and transfer a library');
 libCmd
   .command('add')
   .description('Add npm packages (exact versions) as libraries, or every npm pin of an app with --from widget.json')
@@ -896,6 +896,39 @@ async function runLibReleaseCommand(command: 'push' | 'release', name: string | 
   if (code !== 0) process.exit(code);
 }
 
+/** `lib create`, `lib link` and `lib transfer`: a library a person owns (`lib-owner-command.ts`). */
+async function runLibOwnerCommand(input: import('./lib-owner-command.js').LibOwnerInput): Promise<void> {
+  const [{ runLibOwner }, { getToken }, { jsonEnabled }, { openInBrowser }] = await Promise.all([import('./lib-owner-command.js'), import('./credentials.js'), import('./output.js'), import('./browser-login.js')]);
+  const [baseUrl] = resolvePlatformUrl();
+  const token = await getToken().catch(() => null);
+  const code = await runLibOwner(
+    { ...input, json: jsonEnabled(program) },
+    { baseUrl, token, out: (line) => process.stdout.write(`${line}\n`), err: (line) => process.stderr.write(`${line}\n`), openBrowser: openInBrowser },
+  );
+  if (code !== 0) process.exit(code);
+}
+
+libCmd
+  .command('create')
+  .description('Create a library you own (it has no release until you release a tag of its repository)')
+  .argument('<name>', 'Lower case letters, digits and "-", for example my-lib')
+  .action(async (name: string) => runLibOwnerCommand({ command: 'create', name }));
+
+libCmd
+  .command('link')
+  .description("Connect a library you own to its GitHub repository (finished in your browser)")
+  .argument('<name>', 'The library')
+  .argument('<repo>', 'owner/name on GitHub')
+  .option('--path <dir>', 'The folder of the repository that holds the library')
+  .action(async (name: string, repo: string, options: { path?: string }) => runLibOwnerCommand({ command: 'link', name, repo, path: options.path }));
+
+libCmd
+  .command('transfer')
+  .description('Hand a library you own to another person')
+  .argument('<name>', 'The library')
+  .argument('<user>', '@username of the new owner')
+  .action(async (name: string, to: string) => runLibOwnerCommand({ command: 'transfer', name, to }));
+
 libCmd
   .command('push')
   .description("Read a tag of a platform library's repository as a release would, and show what it holds (writes nothing)")
@@ -905,7 +938,7 @@ libCmd
 
 libCmd
   .command('release')
-  .description("Release a tag of a platform library's repository as the library's next release (platform admins)")
+  .description("Release a tag of a library's repository as the library's next release (its owner, or a platform admin)")
   .argument('<name>', 'The library, for example shared')
   .option('--ref <tag>', 'The version tag, for example v1.2.0')
   .option('--expect-commit <sha>', 'The commit `lib push` showed; the release is refused if the tag names another')

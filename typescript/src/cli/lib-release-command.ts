@@ -10,7 +10,8 @@
  * prints what it found: the commit, the files, the peers (served or not), the root and whether a release would change
  * anything. `release` does the same first, then releases exactly the commit it printed, or nothing.
  *
- * WHO. Only a person signed in as themselves (`robutler login`), and the platform releases only for its admins. An
+ * WHO. Only a person signed in as themselves (`robutler login`), and the platform releases only for the library's
+ * owner or a platform admin (a platform library: a platform admin). An
  * API key, an agent's key and a release token are refused before any request, as for `robutler app release`.
  *
  * Output and exit codes are those of `robutler app`: 0 done, 1 refused or failed, 2 wrong arguments; `--json` prints
@@ -23,7 +24,7 @@ export const LIB_RELEASE_USAGE = `Usage:
   robutler lib push <name> --ref <tag>
   robutler lib release <name> --ref <tag> [--expect-commit <sha>] [--dry-run]
 
-Release one of the platform's libraries from a version tag of its repository. Platform admins only.
+Release a library from a version tag of its repository. Its owner, or a platform admin.
 `;
 
 export interface LibReleaseDeps {
@@ -91,7 +92,7 @@ export async function runLibRelease(input: LibReleaseInput, deps: LibReleaseDeps
 
     const api = new AppApi({ baseUrl: deps.baseUrl, token: deps.token, fetch: deps.fetch });
     if (!api.token) throw new AppCliError('not_signed_in', `You are not signed in to ${api.portalHost}.`, 'Run `robutler login`.');
-    const who = await assertPerson(api, 'release a platform library');
+    const who = await assertPerson(api, 'release a library');
     const route = `/api/libraries/${name}/release`;
 
     // First, what the release would be. Nothing moves.
