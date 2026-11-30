@@ -33,6 +33,8 @@ import {
   runPortalBridge,
   type PortalBridgeOptions,
   type TerminalRouterLike,
+  findDeviceCredential,
+  type DeviceCredential,
 } from '../../../portal/connect';
 
 export interface PortalConnectConfig extends SkillConfig {
@@ -49,6 +51,12 @@ export interface PortalConnectConfig extends SkillConfig {
    * over the agent's.
    */
   identity?: SigningIdentity;
+  /**
+   * A device sign-in to present when neither a token nor a signing identity
+   * can open the socket. Left unset, the skill looks for the one
+   * `robutler agent login` stored for this agent on this portal.
+   */
+  device?: DeviceCredential;
   /** Workspace `terminal` node support (see PortalBridgeOptions.terminal). */
   terminal?: boolean | TerminalRouterLike;
   /**
@@ -153,13 +161,23 @@ export class PortalConnectSkill extends Skill {
     const cfg = this.config as PortalConnectConfig;
     const token = this.token;
     const identity = this.identity;
-    checkPortalCredential({ token, identity });
+    // A stored device sign-in (`robutler agent login`) is looked for only
+    // when the token and the identity cannot open the socket.
+    let device: DeviceCredential | undefined = cfg.device;
+    try {
+      checkPortalCredential({ token, identity, device });
+    } catch (err) {
+      device = device ?? (await findDeviceCredential(this.agent.name, this.portalWsUrl));
+      if (!device) throw err;
+      checkPortalCredential({ token, identity, device });
+    }
 
     this.abort = new AbortController();
     const options: PortalBridgeOptions = {
       portalUrl: this.portalWsUrl,
       ...(token ? { token } : {}),
       ...(identity ? { identity } : {}),
+      ...(device ? { device } : {}),
       signal: this.abort.signal,
       ...(cfg.terminal !== undefined ? { terminal: cfg.terminal } : {}),
       ...(cfg.artifacts ? { artifacts: cfg.artifacts } : {}),

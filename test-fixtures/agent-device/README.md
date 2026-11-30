@@ -9,4 +9,4 @@ One set of vectors for every SDK in this repository. A signer is correct when it
 
 The keys in these files are test keys, published so that anyone can reproduce the signatures. Never use them for a real device.
 
-Checked by `rust/crates/webagents/tests/auth_vectors.rs`.
+Checked by `rust/crates/webagents/tests/auth_vectors.rs`, `typescript/tests/unit/crypto/device-signature-vectors.test.ts` and `python/tests/crypto/test_device_signature_vectors.py`.

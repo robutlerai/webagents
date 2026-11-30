@@ -77,7 +77,7 @@ Both take `--watch <dir>` for another folder. See
 
 ```bash
 webagents login                     # sign in through the browser
-webagents login --token <key>       # with an API key, for a script
+webagents login --token <key>       # with an API key, for a script (deprecated; see Sign a device in)
 webagents login --url <portal>      # sign in to another portal, and use it from now on
 webagents logout
 webagents whoami
@@ -92,9 +92,10 @@ webagents cas ls <project>[:<path>] # a project's files; also cat, mounts, mount
 webagents cas mount <project> --pdk sky130A   # mount a published PDK at pdk/sky130A@<version>
 git clone casfs://<project>         # a project as a git repository (git-remote-casfs); pushes land on your own branch
 robutler app <command>              # your apps: create, link, push, status, release, hooks, secrets, logs, token (see Apps)
+robutler agent login <@agent|id>    # sign this device in as one of your agents; also logout, devices (see Sign a device in)
 ```
 
-See [Publish](./deploy.md) and [Project Files](../api/casfs.md).
+See [Publish](./deploy.md), [Sign a device in](./agent-login.md) and [Project Files](../api/casfs.md).
 
 ## Setup and Checks
 

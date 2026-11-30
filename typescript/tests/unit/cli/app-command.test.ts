@@ -168,6 +168,14 @@ describe('text from the server is data', () => {
     expect(r.err[0]).toBe('failed now');
   });
 
+  it('status prints where anyone can open the current release', async () => {
+    const pub = 'https://robutler.ai/w/7662b3e4-0000-4000-8000-000000000001';
+    routes[`GET /api/apps/${APP}`] = () => ({ status: 200, body: { app: { id: APP, name: 'Counter', public: true, publicUrl: pub, draft: 'e'.repeat(64) } } });
+    const r = await run(['status']);
+    expect(r.out.join('\n')).toContain('public:   yes');
+    expect(r.out.join('\n')).toContain(`open:     ${pub}`);
+  });
+
   it('prints names from the server without their escapes', async () => {
     routes[`GET /api/apps/${APP}`] = () => ({ status: 200, body: { app: { id: APP, name: 'Nice\u001b[2K‮app', public: true, draft: 'e'.repeat(64), link: { repo: 'o/r\u001b[31m', branch: 'main' } } } });
     const r = await run(['status']);
@@ -207,6 +215,26 @@ describe('app create, use, link', () => {
     expect(readBinding(cwd, baseUrl)).toEqual({ id: APP, name: 'platformer', widgetId: AGENT, agentId: AGENT });
     // The file holds ids and a name: nothing of the credential.
     expect(fs.readFileSync(path.join(cwd, '.robutler', 'app.json'), 'utf8')).not.toContain(PERSON);
+  });
+
+  it('copies the starter files into an empty folder, never over a file, never outside it', async () => {
+    const cwd = folder(false);
+    routes['POST /api/apps'] = () => ({ status: 201, body: { ok: true, app: { id: APP, name: 'counter' } } });
+    const draft = Object.assign(fakeDraft({ 'widget.json': '{"name":"counter"}', 'index.html': '<p>x</p>', 'tools/data.js': 'export default 1' }), {
+      async read(rel: string) { return new Uint8Array(draft.files.get(rel)!); },
+    });
+    const r = await run(['create', 'counter'], { cwd, openDraft: async () => draft });
+    expect(r.code).toBe(0);
+    expect(fs.readFileSync(path.join(cwd, 'tools', 'data.js'), 'utf8')).toBe('export default 1');
+    expect(fs.existsSync(path.join(cwd, 'widget.json'))).toBe(true);
+    expect(r.out.join('\n')).toContain('Copied the 3 starter files');
+
+    // A folder with files of its own is left alone.
+    const busy = folder(false);
+    fs.writeFileSync(path.join(busy, 'mine.txt'), 'keep');
+    const r2 = await run(['create', 'counter'], { cwd: busy, openDraft: async () => draft });
+    expect(r2.code).toBe(0);
+    expect(fs.existsSync(path.join(busy, 'widget.json'))).toBe(false);
   });
 
   it('refuses a second app for a bound folder, and says what to do when the portal has no create route', async () => {
@@ -289,6 +317,19 @@ describe('app push', () => {
     expect(draft.commits).toBe(1);
   });
 
+  it('refuses to delete a file its own widget.json still names, and sends nothing', async () => {
+    const cwd = appFolder();
+    fs.writeFileSync(path.join(cwd, 'app', 'widget.json'), JSON.stringify({ name: 'p', tools: [{ name: 'd', _meta: { robutler: { file: 'tools/data.js' } } }], _meta: { ui: { resourceUri: './index.html' } } }));
+    const draft = fakeDraft({ 'tools/data.js': 'fn', 'README.md': 'x' });
+    const r = await run(['push'], { cwd, openDraft: async () => draft });
+    expect(r.code).toBe(1);
+    expect(r.err[0]).toContain('widget.json names tools/data.js');
+    expect(draft.files.has('tools/data.js')).toBe(true);
+    expect(draft.commits).toBe(0);
+    expect((await run(['push', '--keep-extra'], { cwd, openDraft: async () => draft })).code).toBe(0);
+    expect(draft.files.has('tools/data.js')).toBe(true);
+  });
+
   it('refuses a folder with no widget.json and a symbolic link', async () => {
     const cwd = appFolder();
     expect((await run(['push', '.'], { cwd })).err[0]).toContain('no widget.json');
@@ -353,6 +394,25 @@ describe('app release is a person\'s act', () => {
     expect(r.out.join('\n')).toContain(`security hash: ${HASH}`);
     expect(seen.map((s) => s.body)).toEqual([undefined, { ref: 'v1', sha: SHA, dryRun: true }, { ref: 'v1', sha: SHA, acceptSecurity: HASH }]);
     expect(r.out.at(-1)).toBe('Released as version 2.');
+  });
+
+  it('prints the link anyone can open the release at, and returns it under --json', async () => {
+    routes['GET /api/users/me'] = me();
+    const pub = 'https://robutler.ai/w/7662b3e4-0000-4000-8000-000000000001';
+    routes[`POST /api/apps/${APP}/release`] = (req) => ((req.body as { dryRun?: boolean }).dryRun ? preview() : { status: 200, body: { ok: true, outcome: 'released', version: '2', url: 'https://robutler.ai/w/working', publicUrl: pub } });
+    const r = await run(['release', '--ref', 'v1']);
+    expect(r.out.join('\n')).toContain(`Anyone can open it: ${pub}`);
+    const j = await run(['release', '--ref', 'v1', '--json']);
+    expect(JSON.parse(j.out.join('\n')).data.publicUrl).toBe(pub);
+  });
+
+  it('a dry run keeps the portal\'s direct and reason, in words and under --json', async () => {
+    routes['GET /api/users/me'] = me();
+    routes[`POST /api/apps/${APP}/release`] = () => preview({ direct: false, reason: 'not_public' });
+    const r = await run(['release', '--ref', 'v1', '--dry-run']);
+    expect(r.out.join('\n')).toContain('It would wait for your approval in the portal (not public).');
+    const j = JSON.parse((await run(['release', '--ref', 'v1', '--dry-run', '--json'])).out.join('\n'));
+    expect(j.data).toMatchObject({ outcome: 'preview', direct: false, reason: 'not_public' });
   });
 
   it('never accepts a widening by itself: it prints the changes and the hash and stops with exit 3', async () => {
@@ -511,6 +571,38 @@ describe('app hooks and logs', () => {
     const r = await run(['logs', '--function', 'checkout', '--limit', '5']);
     expect(seen[0].url).toContain('limit=5');
     expect(r.out[0]).toBe('2030-01-01T00:00:00.000Z  error       12 ms  timeout');
+  });
+
+  it('names a function the agent does not declare instead of saying there are no runs', async () => {
+    routes[`GET /api/agents/${AGENT}/functions/nope/invocations`] = () => ({ status: 404, body: { error: 'function not declared' } });
+    const r = await run(['logs', '--function', 'nope']);
+    expect(r.code).toBe(1);
+    expect(r.all).toContain('declares no function named nope');
+    expect(r.all).not.toContain('No runs yet');
+  });
+});
+
+describe('app secrets, the answers for a missing function or a name never set', () => {
+  const route = `/api/agents/${AGENT}/functions/nope/secret`;
+  it('list: an undeclared function is named, not "does not offer"', async () => {
+    routes[`GET ${route}`] = () => ({ status: 404, body: { error: 'function not declared' } });
+    const r = await run(['secrets', 'list', '--function', 'nope']);
+    expect(r.code).toBe(1);
+    expect(r.all).toContain('declares no function named nope');
+    expect(r.all).not.toContain('does not offer');
+  });
+  it('list: a portal without the route is still "does not offer"', async () => {
+    const r = await run(['secrets', 'list', '--function', 'nope']);
+    expect(r.all).toContain('does not offer listing secret names');
+  });
+  it('unset: a name that was not set says so; one that was says Removed; an old portal keeps the old line', async () => {
+    const at = `/api/agents/${AGENT}/functions/checkout/secret`;
+    routes[`DELETE ${at}`] = () => ({ status: 200, body: { ok: true, removed: false } });
+    expect((await run(['secrets', 'unset', 'GPASS_KEY', '--function', 'checkout'])).out[0]).toBe('GPASS_KEY was not set. Nothing was removed.');
+    routes[`DELETE ${at}`] = () => ({ status: 200, body: { ok: true, removed: true } });
+    expect((await run(['secrets', 'unset', 'GPASS_KEY', '--function', 'checkout'])).out[0]).toBe('Removed GPASS_KEY.');
+    routes[`DELETE ${at}`] = () => ({ status: 200, body: { ok: true } });
+    expect((await run(['secrets', 'unset', 'GPASS_KEY', '--function', 'checkout'])).out[0]).toBe('Removed GPASS_KEY.');
   });
 });
 

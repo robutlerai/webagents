@@ -698,7 +698,8 @@ program
       const { validateToken } = await import('./auth-check.js');
       result = await validateToken(portalUrl, token);
       if (!result.ok) {
-        console.error(`Could not authenticate: ${result.reason}`);
+        // A retired key exchange answers with its own sentence, naming what to run instead.
+        console.error(result.retired ? result.reason : `Could not authenticate: ${result.reason}`);
         process.exit(1);
       }
     }

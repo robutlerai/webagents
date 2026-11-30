@@ -28,6 +28,7 @@ Options:
 
   robutler login | logout | whoami   Your sign-in on Robutler
   robutler app <command> ...         Your apps: create, link, push, status, release, hooks, secrets, logs, token
+  robutler agent <command> ...       Sign a device in as an agent: login, logout, devices
   robutler cas <command> ...         Project files: ls, cat, mounts, mount, unmount, update
 
 For the full command surface, use \`webagents\`.
@@ -41,7 +42,9 @@ export type RobutlerCommand =
   /** Run `webagents` with these arguments. */
   | { kind: 'run'; argv: string[] }
   /** `robutler app ...`: these are the arguments after `app`, run by `app-command.ts`. */
-  | { kind: 'app'; argv: string[] };
+  | { kind: 'app'; argv: string[] }
+  /** `robutler agent ...`: these are the arguments after `agent`, run by `agent-command.ts`. */
+  | { kind: 'agent'; argv: string[] };
 
 /** The main CLI's commands `robutler` offers under their own names. */
 const PASSED_THROUGH: ReadonlySet<string> = new Set(['cas', 'login', 'logout', 'whoami']);
@@ -50,6 +53,8 @@ const PASSED_THROUGH: ReadonlySet<string> = new Set(['cas', 'login', 'logout', '
 export function robutlerCommand(argv: string[]): RobutlerCommand {
   // `robutler app ...` is this command's own: the apps of the signed-in person.
   if (argv[0] === 'app') return { kind: 'app', argv: argv.slice(1) };
+  // `robutler agent ...` too: signing a device in as an agent.
+  if (argv[0] === 'agent') return { kind: 'agent', argv: argv.slice(1) };
   // `robutler cas ...` and the sign-in commands are the main CLI's, as they are.
   if (argv[0] !== undefined && PASSED_THROUGH.has(argv[0])) return { kind: 'run', argv };
   let agent = 'robutler';

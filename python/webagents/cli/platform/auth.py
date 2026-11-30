@@ -73,6 +73,7 @@ async def _login_with_browser(say: Callable[[str], None] = print, base: Optional
     state = secrets.token_urlsafe(16)
     port = str(CALLBACK_PORT)
     auth_url = f"{base or _base()}{CLI_AUTH_PATH}?port={port}&state={state}"
+    say(f"Browser on another machine? Run {cli_command('login --code')} instead.")
     say("Opening your browser to confirm the sign-in...")
     say(f"If the browser does not open, visit: {auth_url}")
     webbrowser.open(auth_url)
@@ -97,6 +98,52 @@ async def _login_with_browser(say: Callable[[str], None] = print, base: Optional
         auth_type="jwt",
         username=username,
         expires_at=expires_at,
+        authenticated_at=datetime.utcnow().isoformat(),
+    )
+    return {"username": username, "auth_type": "jwt"}
+
+
+def code_login(ask: Callable[[str], str], say: Callable[[str], None] = print, base: Optional[str] = None, post=None) -> Dict:
+    """Sign in from a machine whose browser is somewhere else (a server, a container, an SSH session), by a one-time
+    code. The TypeScript `codeLogin`'s steps and words (`typescript/src/cli/browser-login.ts`, 2026-11-27; portal
+    lib/auth/cli-code.ts). PKCE: this terminal keeps the verifier and sends only its S256 challenge in the link, so the
+    code is worthless anywhere else. The portal takes the code once, right or wrong. `post` is for the tests.
+    """
+    import base64
+    import hashlib
+    import secrets
+
+    portal = (base or _base()).rstrip("/")
+    verifier = secrets.token_urlsafe(32)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+    say("Open this link in a browser on any device, sign in and press Authorize:")
+    say(f"  {portal}{CLI_AUTH_PATH}?mode=code&challenge={challenge}")
+    code = (ask("Then type the code it shows: ") or "").strip()
+    if not code:
+        raise ValueError("No code entered.")
+    if post is None:
+        import httpx
+
+        def post(url: str, payload: Dict):
+            return httpx.post(url, json=payload, timeout=30.0)
+
+    response = post(f"{portal}/api/auth/cli/exchange", {"code": code, "verifier": verifier})
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    token = body.get("token")
+    if response.status_code >= 400 or not isinstance(token, str):
+        message = body.get("message")
+        raise ValueError(message if isinstance(message, str) else f"The code was not accepted ({response.status_code}).")
+    username = body.get("username") if isinstance(body.get("username"), str) else ""
+    get_state().set_credentials(
+        access_token=token,
+        auth_type="jwt",
+        username=username,
+        expires_at=(datetime.utcnow() + timedelta(days=EXPIRES_IN_DAYS)).isoformat(),
         authenticated_at=datetime.utcnow().isoformat(),
     )
     return {"username": username, "auth_type": "jwt"}
@@ -248,6 +295,13 @@ async def _login_with_api_key(api_key: str, base: Optional[str] = None) -> Dict:
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             json={},
         )
+    if resp.status_code == 403:
+        # The portal can retire the key exchange; its sentence names what to run instead.
+        from ..account import retired_exchange_reason
+
+        retired = retired_exchange_reason(resp)
+        if retired:
+            raise ValueError(retired)
     if resp.status_code != 200:
         raise ValueError(f"Token exchange failed: {resp.status_code} {resp.text}")
     data = resp.json()

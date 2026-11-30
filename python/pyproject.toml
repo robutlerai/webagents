@@ -142,6 +142,11 @@ robutler = []
 all = [
     "webagents[llm,embeddings,scraping,tui,lsp,robutler,keyring]",
 ]
+# The QR code `robutler agent login` draws in a terminal. Optional: without it
+# the address is printed instead. Pinned to one version.
+qr = [
+    "segno==1.6.6",
+]
 dev = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",

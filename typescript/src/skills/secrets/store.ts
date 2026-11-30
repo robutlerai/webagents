@@ -63,6 +63,7 @@
 
 import {
   KeychainAccess,
+  KeychainDialogBlocked,
   NO_DEFAULT_KEYCHAIN,
   defaultKeychainAvailable,
   legacyServiceName,
@@ -428,13 +429,14 @@ export class SecretStore implements SecretStoreLike {
       const { value, outcome } = await this.access.get(name);
       // Copied from the old shared name just now: list it as this SDK's own.
       if (outcome === 'adopted') await this.noteIndex(name, true);
-      if (outcome === 'blocked') {
-        const map = await this.readFileMap();
-        if (Object.prototype.hasOwnProperty.call(map, name)) return map[name];
-        await this.access.reportBlocked(name);
-        return null;
-      }
-      return value;
+      if (value !== null) return value;
+      // Not in the keystore, or the keystore could not be read: a copy in the
+      // fallback file stands in. It is there when the keystore refused a write
+      // (see `set`), or was written before this machine had a keystore.
+      const map = await this.readFileMap();
+      if (Object.prototype.hasOwnProperty.call(map, name)) return map[name];
+      if (outcome === 'blocked') await this.access.reportBlocked(name);
+      return null;
     }
     this.warnIfFallback();
     const map = await this.readFileMap();
@@ -450,7 +452,27 @@ export class SecretStore implements SecretStoreLike {
     if (this.access) {
       // Throws `KeychainDialogBlocked` (the one sentence) when replacing the
       // item needs macOS to ask and nobody can answer.
-      await this.access.set(name, value);
+      try {
+        await this.access.set(name, value);
+      } catch (error) {
+        if (error instanceof KeychainDialogBlocked) throw error;
+        // A keystore that is present but refuses the write: a locked Linux
+        // Secret Service whose unlock prompt was dismissed or cannot be shown
+        // (an SSH session, a headless desktop), a D-Bus error. The value is
+        // written to the 0600 fallback file instead, with the reason, so a
+        // sign-in the person just approved is not lost to an uncaught error.
+        // `get` reads that copy back; `delete` sweeps both backends.
+        const reason = error instanceof Error ? error.message : String(error);
+        console.warn(
+          `[webagents] the OS keystore refused to store secret "${name}" (${reason}); ` +
+            `wrote it as PLAINTEXT to ${this.filePath} instead`,
+        );
+        const map = await this.readFileMap();
+        map[name] = value;
+        await this.writeFileMap(map);
+        await this.noteIndex(name, true);
+        return 'file';
+      }
       // THE INDEX IS MAINTAINED HERE, not by the caller (2026-09-24), matching
       // `python/webagents/agents/skills/local/secrets/store.py`. `noteIndex`
       // was public and each caller had to remember it: `SecretsSkill` did, and

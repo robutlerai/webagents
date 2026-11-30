@@ -462,11 +462,12 @@ def acp(
 def login(
     url: Optional[str] = typer.Option(None, "-u", "--url", metavar="<url>", help="Portal URL (default: platform.url, or ROBUTLER_API_URL)"),
     token: Optional[str] = typer.Option(None, "-t", "--token", metavar="<token>", help="API key to sign in with, instead of the browser"),
+    code: bool = typer.Option(False, "--code", help="Sign in from a machine without a browser: open a link anywhere and type the code it shows"),
 ) -> None:
     """Sign in to Robutler"""
     from .account import login_command
 
-    raise typer.Exit(login_command(url, token))
+    raise typer.Exit(login_command(url, token, code=code))
 
 
 @app.command("logout", cls=CommanderCommand)

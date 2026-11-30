@@ -7,6 +7,82 @@ or **[rs]** (the Rust crates).
 Entries describe each change in terms of what a developer has to edit, because
 most of them are breaking.
 
+## Unreleased
+
+### Added
+
+- **`robutler agent login`, `logout`, `devices`** [both]. Sign a device in as
+  one of your agents. The device makes a new Ed25519 key, shows a short code
+  and the key's fingerprint, and waits; the agent's owner allows it in a
+  browser. The key is kept in the OS keystore (or an owner-only file) under
+  `agent-device:<portal host>:<agent id>`, and `~/.robutler/agents.json` lists
+  the sign-ins with nothing secret in it. `logout` signs the device out on the
+  platform and removes the key. See `docs/cli/agent-login.md`.
+- **`serve` and `connect` use a stored device sign-in** [both]. With no agent
+  token configured and no public https address to sign from,
+  `PortalConnectSkill` looks for the sign-in `robutler agent login` stored for
+  the agent and signs the socket handshake with the device's key. A token and
+  a served identity keep working as before and take precedence. New option:
+  `device`.
+- **The device form of the request signature** [both]. `signDeviceMessage`,
+  `signDeviceRequest` and `DeviceIdentity` (TypeScript), `sign_device_request`,
+  `DeviceAuth` and `DeviceIdentity` (Python): RFC 9421 signatures with no
+  `Signature-Agent` header, `keyid` the key's RFC 7638 thumbprint,
+  `content-digest` covered whenever there is a body and `authorization`
+  covered whenever one is sent. Both signers are held to the shared vectors in
+  `test-fixtures/agent-device/sign-in-vectors.json`, the same file the
+  Rust crates check.
+- **`DeviceClient`** [both]. The device sign-in calls for your own programs:
+  authorize, poll, refresh, a WebSocket ticket, sign-out, and signed requests
+  that need no token. It never follows a redirect with a signed request and
+  can take its clock from the platform (`syncClock`, `sync_clock`).
+- **`webagents login --code`** [py]. The Python CLI signs in from a machine
+  with no browser the way the TypeScript one has since 0.3.11: it prints a
+  link, the person approves it in any signed-in browser and types the
+  one-time code it shows. The two CLIs take the same options again.
+- **An optional QR code** [both]. `robutler agent login` draws a QR code of
+  the address in a terminal when the optional package is present:
+  `qrcode-terminal` 0.12.0 (Apache-2.0, an optional dependency) in TypeScript,
+  `segno` 1.6.6 (BSD-3-Clause, the new `qr` extra) in Python. Without it the
+  address is printed.
+
+### Deprecated
+
+- **`webagents login --token <key>`** [both]. Exchanging an API key for a
+  sign-in is deprecated in favour of `robutler login` (your own sign-in) and
+  `robutler agent login <agent>` (an agent on a device). A platform that has
+  retired the exchange answers 403 `key_exchange_retired`; the command now
+  prints that answer's own sentence and exits 1.
+
+### Fixed
+
+- **A locked system keyring no longer loses a sign-in** [both]. When the OS
+  keystore is present but refuses a write (on Linux, a locked Secret Service
+  whose unlock prompt was dismissed or cannot be shown, as in an SSH session),
+  `robutler login` and every other secret write store the value in the
+  owner-only fallback file instead, with a warning that names the reason.
+  Before, the command stopped with an uncaught error after the browser
+  approval. Reads now find a fallback-file copy whenever the keystore has no
+  item or cannot be read; `delete` already swept both.
+- **`robutler app secrets` and `logs` name a missing function** [ts]. For a
+  function the app's agent does not declare, `secrets list` and `logs` say so
+  instead of "does not offer listing secret names" and "No runs yet.".
+  `secrets unset` says when the name was not set, on a platform that reports
+  it.
+- **`robutler app create` fills an empty folder** [ts]. The new app's starter
+  files are copied into the folder when it holds no files of its own, so the
+  first push edits them. Existing files are never overwritten.
+- **`robutler app push` keeps what `widget.json` names** [ts]. A push that would
+  delete a file the folder's own `widget.json` still names (a function's code,
+  the entry page) stops before anything is sent and says which file.
+  `--keep-extra` still pushes without removing anything.
+- **The public link of a release** [ts]. `app status` and `app release` print
+  the address anyone can open the current release at, when the platform
+  reports one.
+- **`app release --dry-run --json` says whether it would go out at once** [ts].
+  The preview keeps the platform's `direct` and `reason`, and says them in
+  words without `--json`.
+
 ## rust 0.2.0 (2026-11-28)
 
 The first release of the Rust crates from this repository.

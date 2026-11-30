@@ -101,6 +101,8 @@ export interface DraftHandle {
   write(path: string, data: Uint8Array): Promise<unknown>;
   delete(path: string): Promise<void>;
   commit(): Promise<string>;
+  /** A file's bytes from the draft. Optional: `app create` copies the starter files with it when present. */
+  read?(path: string): Promise<Uint8Array>;
 }
 
 export interface AppDeps {
@@ -315,8 +317,61 @@ async function create(ctx: Ctx, words: string[]): Promise<unknown> {
   ctx.say(`Created ${made.name} (${made.id}) on ${ctx.api.portalHost}. It is private until you release it.`);
   if (text(app.openUrl)) ctx.say(`Open it: ${text(app.openUrl, 400)}`);
   ctx.say(`This folder is now bound to it (${path.relative(ctx.deps.cwd, file) || file}).`);
-  ctx.say('Next: `robutler app push` copies your files into its draft.');
-  return { app: made, ...(text(app.openUrl) ? { openUrl: text(app.openUrl, 400) } : {}) };
+  const copied = await copyStarter(ctx, made.id);
+  if (copied.length) ctx.say(`Copied the ${copied.length} starter files of ${made.name} into this folder. Edit them, then \`robutler app push\`.`);
+  else ctx.say('Next: `robutler app push` copies your files into its draft.');
+  return { app: made, ...(text(app.openUrl) ? { openUrl: text(app.openUrl, 400) } : {}), copied };
+}
+
+/**
+ * Copy the new app's starter files into the folder, so the first push edits them instead of deleting them. Only into
+ * a folder that holds no files of its own (the binding aside), never over an existing file, and never a path that
+ * leaves the folder. A failure is said, not fatal: the app exists either way.
+ */
+async function copyStarter(ctx: Ctx, appId: string): Promise<string[]> {
+  let mine: Map<string, string>;
+  try {
+    mine = walkLocal(ctx.root);
+  } catch {
+    return [];
+  }
+  if (mine.size > 0) return [];
+  const copied: string[] = [];
+  try {
+    const draft = await ctx.deps.openDraft(appId);
+    if (typeof draft.read !== 'function') return [];
+    for (const rel of (await walkDraft(draft)).keys()) {
+      const target = path.resolve(ctx.root, rel);
+      if (!target.startsWith(path.resolve(ctx.root) + path.sep) || fs.existsSync(target)) continue;
+      const bytes = await draft.read(rel);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, bytes);
+      copied.push(rel);
+    }
+  } catch (error) {
+    ctx.say(`The starter files were not copied into this folder (${cleanWithout((error as Error)?.message, ctx.api.token ? [ctx.api.token] : []) || 'no reason given'}). \`robutler cas cat ${appId}:<file>\` reads them one by one.`);
+  }
+  return copied;
+}
+
+/** The files the folder's own widget.json names: each function's `file` and the entry page. */
+export function declaredFiles(widgetJsonText: string): string[] {
+  let doc: unknown;
+  try {
+    doc = JSON.parse(widgetJsonText);
+  } catch {
+    return [];
+  }
+  const out = new Set<string>();
+  const add = (v: unknown) => {
+    if (typeof v !== 'string') return;
+    const rel = v.replace(/^\.\//, '');
+    if (rel && !rel.includes('..') && !rel.startsWith('/') && !/^[a-z]+:/i.test(rel)) out.add(rel);
+  };
+  const d = record(doc);
+  for (const tool of list(d.tools)) add(record(record(record(tool)._meta).robutler).file);
+  add(record(record(d._meta).ui).resourceUri);
+  return [...out];
 }
 
 async function use(ctx: Ctx, words: string[]): Promise<unknown> {
@@ -420,6 +475,18 @@ async function push(ctx: Ctx, words: string[]): Promise<unknown> {
   }
   try {
     const remote = await walkDraft(draft);
+    const removed = ctx.flags.get('--keep-extra') === true ? [] : [...remote.keys()].filter((rel) => !local.has(rel));
+    // Never delete what this folder's own widget.json still names (a function's code, the entry page): a folder
+    // missing it would push an app whose declared function has no code. Checked before anything is written.
+    const declared = new Set(declaredFiles(fs.readFileSync(path.join(dir, 'widget.json'), 'utf8')));
+    const wouldBreak = removed.filter((rel) => declared.has(rel));
+    if (wouldBreak.length) {
+      throw new AppCliError(
+        'declared_file_missing',
+        `widget.json names ${wouldBreak.map((r) => clean(r, 200)).join(', ')}, which this folder does not have, so a push would delete ${wouldBreak.length === 1 ? 'it' : 'them'} from the app. Nothing was sent.`,
+        `Put the file${wouldBreak.length === 1 ? '' : 's'} back (\`robutler cas cat ${app.id}:<file>\`), remove ${wouldBreak.length === 1 ? 'it' : 'them'} from widget.json, or push with --keep-extra.`,
+      );
+    }
     const written: string[] = [];
     let unchanged = 0;
     for (const [rel, abs] of local) {
@@ -432,7 +499,6 @@ async function push(ctx: Ctx, words: string[]): Promise<unknown> {
       written.push(rel);
       if (!dryRun) await draft.write(rel, new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
     }
-    const removed = ctx.flags.get('--keep-extra') === true ? [] : [...remote.keys()].filter((rel) => !local.has(rel));
     if (!dryRun) for (const rel of removed) await draft.delete(rel);
     const changed = written.length + removed.length > 0;
     const head = dryRun || !changed ? draft.head : await draft.commit();
@@ -492,6 +558,8 @@ interface Described {
   widgetId?: string;
   agentId?: string;
   public?: boolean;
+  /** Where anyone can open the current release, when one is open by its link. */
+  publicUrl?: string;
   draft?: string;
   release?: Record<string, string>;
   link?: Record<string, string>;
@@ -531,6 +599,7 @@ async function describe(ctx: Ctx, app: AppBinding): Promise<Described> {
     if (isAppId(a.widgetId)) seen.widgetId = a.widgetId;
     if (isAppId(a.agentId)) seen.agentId = a.agentId;
     if (typeof a.public === 'boolean') seen.public = a.public;
+    if (/^https:\/\//.test(text(a.publicUrl, 400))) seen.publicUrl = text(a.publicUrl, 400);
     if (text(a.draft)) seen.draft = text(a.draft, 64);
     if (a.release && typeof a.release === 'object') seen.release = pick(record(a.release), RELEASE_KEYS);
     if (a.link && typeof a.link === 'object') seen.link = pick(record(a.link), LINK_KEYS);
@@ -573,6 +642,7 @@ async function status(ctx: Ctx): Promise<unknown> {
   }
   ctx.say(`${seen.name ?? 'App'} (${seen.id}) on ${ctx.api.portalHost}`);
   if (seen.public !== undefined) ctx.say(`  public:   ${seen.public ? 'yes' : 'no'}`);
+  if (seen.publicUrl) ctx.say(`  open:     ${seen.publicUrl}`);
   ctx.say(`  draft:    ${seen.draft ?? 'empty'}`);
   if (seen.release && Object.keys(seen.release).length) {
     ctx.say('  release:');
@@ -675,8 +745,14 @@ async function release(ctx: Ctx): Promise<unknown> {
   }
   const data = { app: app.id, ...(ref ? { ref } : {}), ...(sha ? { sha } : {}), firstRelease: first, security: note };
   if (dryRun) {
+    // Whether the release would go out at once or wait for an approval in the browser, and why, as the portal said.
+    const direct = typeof preview.body.direct === 'boolean' ? preview.body.direct : undefined;
+    const reason = text(preview.body.reason, 40);
+    if (direct === true) ctx.say('  It would be released at once.');
+    else if (direct === false && reason === 'unchanged') ctx.say('  It is already the release.');
+    else if (direct === false) ctx.say(`  It would wait for your approval in the portal${reason ? ` (${reason.replace(/_/g, ' ')})` : ''}.`);
     ctx.say('Dry run: nothing was released.');
-    return { ...data, outcome: 'preview' };
+    return { ...data, outcome: 'preview', ...(direct !== undefined ? { direct } : {}), ...(reason ? { reason } : {}) };
   }
 
   // The hash that was shown travels with the request, so the portal releases exactly what was read here or refuses.
@@ -701,7 +777,10 @@ function reportRelease(ctx: Ctx, answer: { status: number; body: Record<string, 
   if (outcome !== 'released') throw new AppCliError('bad_answer', `${ctx.api.portalHost} did not say whether the app was released. Check \`robutler app status\`.`);
   ctx.say(`Released${text(answer.body.version) ? ` as version ${text(answer.body.version, 40)}` : ''}.`);
   if (text(answer.body.url)) ctx.say(`Open it: ${text(answer.body.url, 400)}`);
-  return { ...data, outcome, ...(text(answer.body.version) ? { version: text(answer.body.version, 40) } : {}) };
+  // The release's own link, which opens for anyone, signed out included; the address above is the owner's.
+  const publicUrl = /^https:\/\//.test(text(answer.body.publicUrl, 400)) ? text(answer.body.publicUrl, 400) : '';
+  if (publicUrl) ctx.say(`Anyone can open it: ${publicUrl}`);
+  return { ...data, outcome, ...(text(answer.body.version) ? { version: text(answer.body.version, 40) } : {}), ...(publicUrl ? { publicUrl } : {}) };
 }
 
 /**
@@ -768,13 +847,31 @@ function functionPath(ctx: Ctx, app: AppBinding): string {
   return `/api/agents/${agent}/functions/${fn}`;
 }
 
+/**
+ * A 404 the portal gave for the function or its agent, by name, or null. A
+ * portal without the route answers 404 too, with no such words, and that one
+ * is "not offered", not a typo in the function's name.
+ */
+function missingFunction(ctx: Ctx, answer: { status: number; body: Record<string, unknown> }): AppCliError | null {
+  if (answer.status !== 404) return null;
+  const said = typeof answer.body.error === 'string' ? answer.body.error : '';
+  const fn = str(ctx.flags, '--function') ?? '';
+  if (said === 'function not declared') {
+    return new AppCliError('no_function', `The app's agent declares no function named ${fn}.`, "Check the name in the app's manifest; `robutler app status` names its agent.");
+  }
+  if (said === 'Agent not found') {
+    return new AppCliError('no_agent', `${ctx.api.portalHost} knows no agent of yours with that id.`, 'Run `robutler app status` (it records the agent when the portal names it), or pass --agent <id>.');
+  }
+  return null;
+}
+
 async function secrets(ctx: Ctx, words: string[]): Promise<unknown> {
   const [sub, name, ...extra] = words;
   if (sub === 'list') {
     if (name !== undefined) throw usage('Usage: robutler app secrets list --function <name>');
     requireSignIn(ctx);
     const answer = await ctx.api.request('GET', `${functionPath(ctx, binding(ctx))}/secret`, { accept: [404, 405] });
-    if (answer.status !== 200) throw notOffered(ctx, 'listing secret names', "The function's page in the portal lists them.");
+    if (answer.status !== 200) throw missingFunction(ctx, answer) ?? notOffered(ctx, 'listing secret names', "The function's page in the portal lists them.");
     // Names and whether each is set. Nothing else an answer carries is read, a value least of all.
     const names = list(answer.body.bindings)
       .map(record)
@@ -792,9 +889,13 @@ async function secrets(ctx: Ctx, words: string[]): Promise<unknown> {
   requireSignIn(ctx);
   const route = `${functionPath(ctx, binding(ctx))}/secret`;
   if (sub === 'unset') {
-    await ctx.api.request('DELETE', `${route}?binding=${encodeURIComponent(name)}`);
-    ctx.say(`Removed ${name}.`);
-    return { secret: name, set: false };
+    const gone = await ctx.api.request('DELETE', `${route}?binding=${encodeURIComponent(name)}`, { accept: [404] });
+    const missing = missingFunction(ctx, gone);
+    if (missing) throw missing;
+    if (gone.status === 404) throw new AppApiError(404, 'not_found', `${ctx.api.portalHost} answered 404.`, gone.body, '');
+    // `removed` says whether a value was there; a portal that does not say it gets the old line.
+    ctx.say(gone.body.removed === false ? `${name} was not set. Nothing was removed.` : `Removed ${name}.`);
+    return { secret: name, set: false, ...(typeof gone.body.removed === 'boolean' ? { removed: gone.body.removed } : {}) };
   }
   const value = (await ctx.deps.readSecret(`Value for ${name} (not shown): `)).replace(/\r?\n$/, '');
   if (!value) throw new AppCliError('empty_value', 'No value arrived on standard input. Nothing was set.');
@@ -808,7 +909,10 @@ async function logs(ctx: Ctx): Promise<unknown> {
   requireSignIn(ctx);
   const limit = Number(str(ctx.flags, '--limit') ?? '25');
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw usage('--limit is a number from 1 to 200.');
-  const answer = await ctx.api.request('GET', `${functionPath(ctx, binding(ctx))}/invocations?limit=${limit}`);
+  const answer = await ctx.api.request('GET', `${functionPath(ctx, binding(ctx))}/invocations?limit=${limit}`, { accept: [404] });
+  const missing = missingFunction(ctx, answer);
+  if (missing) throw missing;
+  if (answer.status === 404) throw new AppApiError(404, 'not_found', `${ctx.api.portalHost} answered 404.`, answer.body, '');
   const rows = list(answer.body.invocations)
     .map(record)
     .map((r) => ({ at: text(r.startedAt, 40), status: text(r.status, 40), error: text(r.errorCode, 80), ms: text(r.durationMs, 12) }));

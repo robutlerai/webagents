@@ -311,13 +311,18 @@ class SecretStore:
                 # Copied from the old shared name just now: list it as this
                 # SDK's own from here on.
                 self.note_index(name, True)
+            if value is not None:
+                return value
+            # Not in the keystore, or the keystore could not be read: a copy
+            # in the fallback file stands in. It is there when the keystore
+            # refused a write (see `set`), or was written before this machine
+            # had a keystore.
+            fallback = self._read_file_map().get(name)
+            if fallback is not None:
+                return fallback
             if outcome == "blocked":
-                fallback = self._read_file_map().get(name)
-                if fallback is not None:
-                    return fallback
                 self._access.report_blocked(name)
-                return None
-            return value
+            return None
         self.warn_if_fallback()
         return self._read_file_map().get(name)
 
@@ -329,7 +334,30 @@ class SecretStore:
         if self._keyring is not None:
             # Raises `KeychainDialogBlocked` (the one sentence) when replacing
             # the item needs macOS to ask and nobody can answer.
-            self._access.set(name, value)
+            from .keychain_ux import KeychainDialogBlocked
+
+            try:
+                self._access.set(name, value)
+            except KeychainDialogBlocked:
+                raise
+            except Exception as error:  # noqa: BLE001 - a keystore that refuses the write
+                # Present but refusing: a locked Linux Secret Service whose
+                # unlock prompt was dismissed or cannot be shown (an SSH
+                # session, a headless desktop), a D-Bus error. The value goes
+                # to the 0600 fallback file instead, with the reason, so a
+                # sign-in the person just approved is not lost to an uncaught
+                # error. `get` reads that copy back; `delete` sweeps both.
+                logger.warning(
+                    'the OS keystore refused to store secret "%s" (%s); wrote it as PLAINTEXT to %s instead',
+                    name,
+                    error,
+                    self._file_path,
+                )
+                values = self._read_file_map()
+                values[name] = value
+                self._write_file_map(values)
+                self.note_index(name, True)
+                return "file"
             # THE INDEX IS MAINTAINED HERE, not by the caller (2026-09-24).
             # `note_index` was public and every caller had to remember it;
             # `SecretsSkill` did, the CLI's `secrets set` did not, and neither

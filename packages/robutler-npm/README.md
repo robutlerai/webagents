@@ -20,7 +20,15 @@ robutler app release --ref v1   # release a tag; a change in what the app may re
 robutler app status
 ```
 
-Run `robutler --help` and `robutler app --help` for every command and option.
+To run one of your agents on a device (a single-board computer, a server with no public address), sign the device
+in. It shows a code, you allow it in your browser, and you can sign it out at any time:
+
+```bash
+robutler agent login @my-agent  # a new key on this device; its owner allows it in a browser
+robutler agent logout @my-agent # sign this device out and remove its key
+```
+
+Run `robutler --help`, `robutler app --help` and `robutler agent --help` for every command and option.
 
 ## What this package is
 

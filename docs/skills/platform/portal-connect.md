@@ -87,6 +87,12 @@ A token is needed only where the platform cannot fetch the agent's key set:
 a process with no HTTP server, or one served on a loopback or private address.
 An agent served at a public https address signs its handshake instead.
 
+On a device with no public address there is a third way that needs no token:
+sign the device in once with `robutler agent login <agent>`
+(see [Sign a device in](../../cli/agent-login.md)). The skill finds the stored
+sign-in for the agent and signs the handshake with the device's own key. It is
+used only when no token is configured and the agent's identity cannot sign.
+
 Where a token is needed, the skill looks for it in this order: the `token`
 option, `WEBAGENTS_AGENT_TOKEN`, then the key `webagents publish` stored for
 the agent the working directory is linked to. So after one `publish` in the
@@ -196,6 +202,7 @@ TypeScript (`new PortalConnectSkill({...})`), one agent per skill:
 | `portalUrl` | `string` | `WEBAGENTS_PORTAL_URL`, then `PORTAL_WS_URL`, then `wss://robutler.ai/ws` | Portal WS URL (http(s) accepted; `/ws` appended to a bare origin) |
 | `token` | `string` | `WEBAGENTS_AGENT_TOKEN`, then the key `publish`/`deploy` stored for the linked directory | Per-agent key. Optional when the agent is served where the platform can fetch its key set |
 | `identity` | `SigningIdentity` | the identity `serve()` hands the agent | Signs the handshake when there is no token |
+| `device` | `DeviceCredential` | the sign-in `robutler agent login` stored for this agent | Signs the handshake with the device's key when there is no token and the identity cannot sign |
 | `autoReconnect` | `boolean` | `true` | Reconnect on an unexpected close |
 | `reconnectDelayS` | `number` | `5` | Seconds between reconnect attempts |
 | `maxReconnectAttempts` | `number` | `10` | Max consecutive reconnect attempts |

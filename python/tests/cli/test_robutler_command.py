@@ -31,6 +31,8 @@ def test_the_options_mean_the_same(case):
         assert command == ("error", case["error"])
     elif "app" in case:
         assert command == ("app", case["app"])
+    elif "agent" in case:
+        assert command == ("agent", case["agent"])
     else:
         assert command == ("run", case["run"])
 

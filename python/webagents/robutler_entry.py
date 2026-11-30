@@ -31,12 +31,14 @@ Options:
 
   robutler login | logout | whoami   Your sign-in on Robutler
   robutler app <command> ...         Your apps: create, link, push, status, release, hooks, secrets, logs, token
+  robutler agent <command> ...       Sign a device in as an agent: login, logout, devices
   robutler cas <command> ...         Project files: ls, cat, mounts, mount, unmount, update
 
 For the full command surface, use `webagents`.
 """
 
-#: ("help",), ("error", message), ("run", webagents arguments) or ("app", the arguments after `app`).
+#: ("help",), ("error", message), ("run", webagents arguments), ("app", the arguments after `app`)
+#: or ("agent", the arguments after `agent`).
 RobutlerCommand = Union[Tuple[str], Tuple[str, str], Tuple[str, List[str]]]
 
 #: The main CLI's commands `robutler` offers under their own names.
@@ -53,6 +55,9 @@ def robutler_command(argv: List[str]) -> RobutlerCommand:
     # `robutler app ...` is this command's own: the apps of the signed-in person.
     if argv[:1] == ["app"]:
         return ("app", list(argv[1:]))
+    # `robutler agent ...` too: signing a device in as an agent (`cli/agent_command.py`).
+    if argv[:1] == ["agent"]:
+        return ("agent", list(argv[1:]))
     # `robutler cas ...` and the sign-in commands are the main CLI's, as they are.
     if argv[:1] and argv[0] in _PASSED_THROUGH:
         return ("run", list(argv))
@@ -102,6 +107,10 @@ def main() -> None:
     if command[0] == "app":
         print(APP_ELSEWHERE, file=sys.stderr)
         raise SystemExit(2)
+    if command[0] == "agent":
+        from webagents.cli.agent_command import main as agent_main
+
+        raise SystemExit(agent_main(list(command[1])))
     from webagents.cli.main import cli
 
     sys.argv = ["webagents", *command[1]]

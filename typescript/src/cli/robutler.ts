@@ -4,7 +4,7 @@
  *
  * `robutler` is `webagents -a robutler`: the chat with the built-in
  * assistant, or one prompt with `-p`. `robutler app ...` is its own
- * (`app-command.ts`); `login`, `logout`, `whoami` and `cas` are the main CLI's. Since 2026-09-25 it runs through the
+ * (`app-command.ts`), and so is `robutler agent ...` (`agent-command.ts`); `login`, `logout`, `whoami` and `cas` are the main CLI's. Since 2026-09-25 it runs through the
  * main CLI (`robutler-args.ts` says why), as the Python package's does.
  *
  * IT PARSES ITS ARGUMENTS NOW (2026-09-23). This used to be six lines that
@@ -63,6 +63,38 @@ async function runAppCommand(argv: string[]): Promise<number> {
   });
 }
 
+/**
+ * `robutler agent ...`: the portal the CLI is pointed at, the person's
+ * sign-in (sent only by `devices`), and whether a QR can be drawn.
+ */
+async function runAgentCommand(argv: string[]): Promise<number> {
+  const [{ runAgent }, { resolvePlatformUrl }, { getToken }] = await Promise.all([
+    import('./agent-command.js'),
+    import('./config-store.js'),
+    import('./credentials.js'),
+  ]);
+  const [baseUrl] = resolvePlatformUrl();
+  // Only `devices` sends the person's sign-in, so only it reads the keystore.
+  const token = argv.includes('devices') ? await getToken().catch(() => null) : null;
+  let sdk = 'webagents-ts';
+  try {
+    const { createRequire } = await import('node:module');
+    const pkg = createRequire(import.meta.url)('../../package.json') as { version?: string };
+    if (pkg.version) sdk = `webagents-ts/${pkg.version}`;
+  } catch {
+    // The version is a courtesy to the owner reading the list.
+  }
+  return runAgent(argv, {
+    env: process.env,
+    baseUrl,
+    token,
+    out: (line) => process.stdout.write(`${line}\n`),
+    err: (line) => process.stderr.write(`${line}\n`),
+    isTTY: Boolean(process.stdout.isTTY),
+    sdk,
+  });
+}
+
 async function main(): Promise<void> {
   const command = robutlerCommand(process.argv.slice(2));
   if (command.kind === 'help') {
@@ -76,6 +108,9 @@ async function main(): Promise<void> {
   }
   if (command.kind === 'app') {
     process.exit(await runAppCommand(command.argv));
+  }
+  if (command.kind === 'agent') {
+    process.exit(await runAgentCommand(command.argv));
   }
   process.argv = [process.argv[0], process.argv[1], ...command.argv];
   await import('./index.js');
