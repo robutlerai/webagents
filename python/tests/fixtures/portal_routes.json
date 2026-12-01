@@ -1,6 +1,6 @@
 {
   "provenance": {
-    "commit": "14c1026236c3b9393cdcb204a265273d5d882740",
+    "commit": "8652168633687f5e16a224e0ca4c665f39d55282",
     "unlandedRoutes": []
   },
   "routes": [
@@ -815,6 +815,27 @@
       "methods": [
         "POST"
       ],
+      "path": "/api/agents/[id]/device-relay"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "DELETE"
+      ],
+      "path": "/api/agents/[id]/devices/[binding]"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "GET"
+      ],
+      "path": "/api/agents/[id]/devices"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
       "path": "/api/agents/[id]/feature-flags"
     },
     {
@@ -843,6 +864,7 @@
       "catchAll": false,
       "methods": [
         "DELETE",
+        "GET",
         "POST"
       ],
       "path": "/api/agents/[id]/functions/[functionName]/secret"
@@ -1101,6 +1123,41 @@
       "methods": [
         "POST"
       ],
+      "path": "/api/agents/device/authorize"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
+      "path": "/api/agents/device/decision"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
+      "path": "/api/agents/device/refresh"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
+      "path": "/api/agents/device/token"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
+      "path": "/api/agents/device/ws-ticket"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
       "path": "/api/agents/generate-config"
     },
     {
@@ -1225,7 +1282,28 @@
       "methods": [
         "POST"
       ],
+      "path": "/api/apps/[postId]/draft-meta"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
       "path": "/api/apps/[postId]/release/ci"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
+      "path": "/api/apps/[postId]/release"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "GET"
+      ],
+      "path": "/api/apps/[postId]"
     },
     {
       "catchAll": false,
@@ -1262,6 +1340,13 @@
         "POST"
       ],
       "path": "/api/apps/release-tokens"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
+      "path": "/api/apps"
     },
     {
       "catchAll": false,
@@ -1311,6 +1396,13 @@
         "POST"
       ],
       "path": "/api/auth/cli/authorize"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
+      "path": "/api/auth/cli/exchange"
     },
     {
       "catchAll": false,
@@ -1580,6 +1672,13 @@
       "methods": [
         "POST"
       ],
+      "path": "/api/balance/app-consent"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
       "path": "/api/balance/compute-share"
     },
     {
@@ -1640,6 +1739,13 @@
         "HEAD"
       ],
       "path": "/api/blob/cas/[name]"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "GET"
+      ],
+      "path": "/api/blob/cas/pack/[project]/[root]/[offset]"
     },
     {
       "catchAll": false,
@@ -2847,6 +2953,13 @@
     {
       "catchAll": false,
       "methods": [
+        "GET"
+      ],
+      "path": "/api/internal/rooms/bundle"
+    },
+    {
+      "catchAll": false,
+      "methods": [
         "GET",
         "PUT"
       ],
@@ -2879,7 +2992,65 @@
         "GET",
         "POST"
       ],
+      "path": "/api/libraries/[name]/ci"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "path": "/api/libraries/[name]/link"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
+      "path": "/api/libraries/[name]/release/ci"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
+      "path": "/api/libraries/[name]/release"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
+      "path": "/api/libraries/[name]/transfer"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "GET",
+        "POST"
+      ],
       "path": "/api/libraries/credit"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "GET"
+      ],
+      "path": "/api/libraries/resolve"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
+      "path": "/api/libraries"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
+      "path": "/api/libraries/vendor"
     },
     {
       "catchAll": false,
@@ -3301,6 +3472,34 @@
     {
       "catchAll": false,
       "methods": [
+        "POST"
+      ],
+      "path": "/api/packages/[name]/link"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
+      "path": "/api/packages/[name]/release"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "GET"
+      ],
+      "path": "/api/packages/[name]"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
+      "path": "/api/packages/[name]/transfer"
+    },
+    {
+      "catchAll": false,
+      "methods": [
         "GET"
       ],
       "path": "/api/partners/join"
@@ -3447,6 +3646,13 @@
         "GET"
       ],
       "path": "/api/payments/connect/products/targets"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "GET"
+      ],
+      "path": "/api/payments/connect/purchases"
     },
     {
       "catchAll": false,
@@ -3801,6 +4007,13 @@
         "GET"
       ],
       "path": "/api/saved"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "GET"
+      ],
+      "path": "/api/search/apps"
     },
     {
       "catchAll": false,
@@ -4413,6 +4626,13 @@
       "methods": [
         "POST"
       ],
+      "path": "/api/widgets/documents/[id]/write-back"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "POST"
+      ],
       "path": "/api/widgets/documents/bind"
     },
     {
@@ -4499,6 +4719,13 @@
         "POST"
       ],
       "path": "/api/widgets/notifications/mention"
+    },
+    {
+      "catchAll": false,
+      "methods": [
+        "GET"
+      ],
+      "path": "/api/widgets/rooms/app"
     },
     {
       "catchAll": false,
