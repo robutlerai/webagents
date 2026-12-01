@@ -107,6 +107,29 @@ The first release of the Rust crates from this repository.
   gateway print a note asking for the file to be updated. That old id is read
   until the next minor release.
 
+## 0.3.12 (2026-12-01)
+
+### Added
+
+- **`robutler lib add <package>@<version>`** [ts]. Adds a package version as a
+  library on Robutler, so apps can pin it in `widget.json`. Sources: npm
+  (`name@version`), PyPI (`pypi:name==version`), GitHub (`gh:owner/repo@<full commit>`)
+  and Hugging Face (`hf:owner/repo@<full revision>`). Adding a version that is already
+  there prints its release and exits 0.
+- **`robutler lib create | link | push | release | transfer`** [ts]. A library
+  you own: create it, link its repository, push and release a version tag, and
+  transfer it to another account.
+- **`robutler package release | link | transfer`** [ts]. The same commands over
+  apps and libraries alike.
+- **`robutler agent login | logout | devices`** [ts]. Signs a device in as one
+  of your agents, lists its devices and signs one out.
+
+### Changed
+
+- **`robutler app push`** [ts]. Adds the library versions that `widget.json`
+  pins before it pushes; `--no-libs` skips that step.
+- **`robutler login`** [ts]. Says where the sign-in was saved in one plain line.
+
 ## 0.3.11 (2026-11-27)
 
 ### Added
