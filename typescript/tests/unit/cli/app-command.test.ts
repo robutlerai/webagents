@@ -111,6 +111,7 @@ async function run(argv: string[], over: Partial<AppDeps> = {}): Promise<Run> {
     openDraft: async () => {
       throw new Error('the draft was opened');
     },
+    sleep: async () => {},
     ...over,
   });
   return { code, out, err, opened, all: [...out, ...err].join('\n') };
@@ -406,6 +407,35 @@ describe('app status', () => {
     const r = await run(['status', '--json']);
     expect(r.code).toBe(1);
     expect(JSON.parse(r.out.join('\n')).error.code).toBe('app_not_found');
+  });
+
+  // LITTLEJS-WALK F2 (dev, 2026-12-01): one 500 from the status route right after a push printed "Could not read the
+  // app" for an app that was fine. The CLI asks once more, and the person sees the status.
+  it('asks the status route once more after a server error, in both output forms', async () => {
+    for (const form of [['status'], ['status', '--json']]) {
+      let calls = 0;
+      routes[`GET /api/apps/${APP}`] = () =>
+        ++calls === 1
+          ? { status: 500, body: { ok: false, error: { code: 'internal', message: 'Could not read the app.' } } }
+          : { status: 200, body: { ok: true, app: { id: APP, name: 'Platformer', public: false, draft: 'd'.repeat(64) } } };
+      const r = await run(form);
+      expect(r.code).toBe(0);
+      expect(calls).toBe(2);
+      if (form.length === 1) expect(r.out.join('\n')).toContain(`draft:    ${'d'.repeat(64)}`);
+      else expect(JSON.parse(r.out.join('\n')).data.draft).toBe('d'.repeat(64));
+    }
+  });
+
+  it('shows the server error after the second failure and pieces nothing together', async () => {
+    let calls = 0;
+    const asked: string[] = [];
+    routes[`GET /api/apps/${APP}`] = () => (calls++, { status: 500, body: { ok: false, error: { code: 'status_unavailable', message: 'The app status could not be read.' } } });
+    routes[`GET /api/casfs/projects/${APP}`] = () => (asked.push('project'), { status: 200, body: { ok: true, head: 'f'.repeat(64) } });
+    const r = await run(['status']);
+    expect(r.code).toBe(1);
+    expect(calls).toBe(2);
+    expect(asked).toEqual([]);
+    expect(r.err[0]).toBe('The app status could not be read.');
   });
 });
 

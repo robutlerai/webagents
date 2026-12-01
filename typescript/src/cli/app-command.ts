@@ -124,6 +124,8 @@ export interface AppDeps {
   /** A secret's value: typed with echo off at a terminal, or everything piped in. Never an argument. */
   readSecret(prompt: string): Promise<string>;
   openDraft(appId: string): Promise<DraftHandle>;
+  /** Wait before asking again (tests pass a stand-in). Defaults to a real timer. */
+  sleep?(ms: number): Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -628,9 +630,25 @@ const RELEASE_KEYS = ['version', 'ref', 'sha', 'root', 'at', 'releasedAt'] as co
  * it; otherwise the project, its repository link and its releases, each asked
  * on its own and each allowed to be missing.
  */
+/**
+ * The app's own status route, asked once more after a server error, one second later. Why (LITTLEJS-WALK finding
+ * F2, dev, 2026-12-01): right after `app push` the route answered 500 "Could not read the app" for an app that was
+ * fine a minute later. A second server error is shown as the server said it: no status is pieced together on this
+ * side, because a status built around a server fault would hide the fault.
+ */
+async function ownStatus(ctx: Ctx, id: string): Promise<{ status: number; body: Record<string, unknown> }> {
+  try {
+    return await ctx.api.request('GET', `/api/apps/${id}`, { accept: [404, 405] });
+  } catch (error) {
+    if (!(error instanceof AppApiError) || error.status < 500) throw error;
+  }
+  await (ctx.deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))))(1000);
+  return ctx.api.request('GET', `/api/apps/${id}`, { accept: [404, 405] });
+}
+
 async function describe(ctx: Ctx, app: AppBinding): Promise<Described> {
   const seen: Described = { id: app.id, ...(app.name ? { name: app.name } : {}), notes: [] };
-  const own = await ctx.api.request('GET', `/api/apps/${app.id}`, { accept: [404, 405] });
+  const own = await ownStatus(ctx, app.id);
   if (own.status === 200 && isAppId(record(own.body.app).id)) {
     const a = record(own.body.app);
     if (text(a.name)) seen.name = text(a.name, 120);

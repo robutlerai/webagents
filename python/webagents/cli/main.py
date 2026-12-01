@@ -566,7 +566,7 @@ def cas(
         emit({"result": result})
 
 
-lib_app = typer.Typer(help="Third-party libraries apps can pin: add", no_args_is_help=True, cls=commander_group())
+lib_app = typer.Typer(help="Libraries apps can pin: add npm packages; create, link, release and transfer a library", no_args_is_help=True, cls=commander_group())
 app.add_typer(lib_app, name="lib")
 
 
@@ -603,6 +603,72 @@ def lib_add(
         return
     if not ok:
         raise typer.Exit(1)
+
+
+# `lib create|link|transfer|push|release` (2026-12-01): declared with the TypeScript CLI's exact words, so the two CLIs
+# still take the same commands (tests/cli/test_cli_parity.py), and answered here by name: the library owner and
+# release flows (browser consent, the tag reads) live in the TypeScript CLI only. The same shape as `files` subcommands
+# this CLI does not carry (`Files:NotInPython`): a refusal that says where the command is, never a silent no-op.
+def _lib_not_in_python(ctx: typer.Context, command: str) -> None:
+    from .output import fail
+
+    message = f"`lib {command}` is in the TypeScript CLI (npm package webagents); this CLI has lib add"
+    if _json_enabled(ctx):
+        fail("Lib:NotInPython", message)
+    print(message, file=sys.stderr)
+    raise typer.Exit(1)
+
+
+@lib_app.command("create", cls=CommanderCommand)
+def lib_create(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help='Lower case letters, digits and "-", for example my-lib'),
+) -> None:
+    """Create a library you own (it has no release until you release a tag of its repository)"""
+    _lib_not_in_python(ctx, "create")
+
+
+@lib_app.command("link", cls=CommanderCommand)
+def lib_link(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="The library"),
+    repo: str = typer.Argument(..., help="owner/name on GitHub"),
+    path: Optional[str] = typer.Option(None, "--path", metavar="<dir>", help="The folder of the repository that holds the library"),
+) -> None:
+    """Connect a library you own to its GitHub repository (finished in your browser)"""
+    _lib_not_in_python(ctx, "link")
+
+
+@lib_app.command("transfer", cls=CommanderCommand)
+def lib_transfer(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="The library"),
+    user: str = typer.Argument(..., help="@username of the new owner"),
+) -> None:
+    """Hand a library you own to another person"""
+    _lib_not_in_python(ctx, "transfer")
+
+
+@lib_app.command("push", cls=CommanderCommand)
+def lib_push(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="The library, for example shared"),
+    ref: Optional[str] = typer.Option(None, "--ref", metavar="<tag>", help="The version tag, for example v1.2.0"),
+) -> None:
+    """Read a tag of a platform library's repository as a release would, and show what it holds (writes nothing)"""
+    _lib_not_in_python(ctx, "push")
+
+
+@lib_app.command("release", cls=CommanderCommand)
+def lib_release(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="The library, for example shared"),
+    ref: Optional[str] = typer.Option(None, "--ref", metavar="<tag>", help="The version tag, for example v1.2.0"),
+    expect_commit: Optional[str] = typer.Option(None, "--expect-commit", metavar="<sha>", help="The commit `lib push` showed; the release is refused if the tag names another"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be released and stop"),
+) -> None:
+    """Release a tag of a library's repository as the library's next release (its owner, or a platform admin)"""
+    _lib_not_in_python(ctx, "release")
 
 
 @app.command("link", cls=CommanderCommand)

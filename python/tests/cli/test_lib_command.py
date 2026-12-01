@@ -83,3 +83,29 @@ def test_run_lib_add_refusals():
     assert not run_lib_add(post, "u", "tok", [], None, None, io)
     assert not run_lib_add(post, "u", "tok", ["a@1.0.0", "b@1.0.0"], None, "sha512-x", io)
     assert calls == []
+
+
+# `lib create|link|transfer|push|release` live in the TypeScript CLI only (2026-12-01). This CLI declares them with the
+# same words, for test_cli_parity, and refuses each by name: exit 1, and one `Lib:NotInPython` document under --json.
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["create", "my-lib"],
+        ["link", "my-lib", "o/r", "--path", "lib"],
+        ["transfer", "my-lib", "@ada"],
+        ["push", "shared", "--ref", "v1.0.0"],
+        ["release", "shared", "--ref", "v1.0.0", "--expect-commit", "abc", "--dry-run"],
+    ],
+)
+def test_owner_and_release_commands_name_the_typescript_cli(args):
+    from typer.testing import CliRunner
+
+    from webagents.cli.main import app
+
+    plain = CliRunner().invoke(app, ["lib", *args])
+    assert plain.exit_code == 1
+    assert f"`lib {args[0]}` is in the TypeScript CLI (npm package webagents)" in plain.output
+    as_json = CliRunner().invoke(app, ["--json", "lib", *args])
+    assert as_json.exit_code == 1
+    doc = json.loads(as_json.stdout)
+    assert doc["ok"] is False and doc["error"]["code"] == "Lib:NotInPython"
