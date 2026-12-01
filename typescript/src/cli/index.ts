@@ -854,20 +854,28 @@ program
     }
   });
 
-const libCmd = program.command('lib').description('Libraries apps can pin: add npm packages; create, link, release and transfer a library');
+const libCmd = program.command('lib').description('Libraries apps can pin: add third-party libraries; create, link, release and transfer a library');
 libCmd
   .command('add')
-  .description('Add npm packages (exact versions) as libraries, or every npm pin of an app with --from widget.json')
-  .argument('[specs...]', '<package>@<exact version>, one or more')
-  .option('--from <file>', 'Add every "npm:" pin in this widget.json')
-  .option('--integrity <sha512>', 'The sha512 from a lockfile, as a second check (one package only)')
-  .action(async (specs: string[], options: { from?: string; integrity?: string }) => {
+  .description('Add third-party libraries (npm, pypi:, gh:, hf:; exact versions and full commits), or every such pin of an app with --from widget.json')
+  .argument('[specs...]', '<package>@<exact version>, pypi:<package>==<version>, gh:<owner>/<repo>@<commit> or hf:<org>/<repo>@<revision>')
+  .option('--from <file>', 'Add every npm:, gh:, pypi: and hf: pin in this widget.json')
+  .option('--integrity <sha512>', 'The sha512 from a lockfile, as a second check (one npm package only)')
+  .option('--only <list>', 'Platform admins: the files to take, as path prefixes separated by commas (npm, gh:, hf:)')
+  .option('--suffix <list>', 'Platform admins: keep only files ending in one of these, separated by commas (gh:)')
+  .option('--licence-file <path>', 'Platform admins: where the licence text is in the repository (gh:)')
+  .option('--licence-accepted <name>', 'Platform admins: a licence outside the allowlist that you read and accepted; the release records it')
+  .option('--wheel <file>', 'Platform admins: the wheel to take, by file name (pypi:)')
+  .option('--pdk <name>', 'Platform admins: release the commit as the PDK pdk/<name> (gh:)')
+  .action(async (specs: string[], raw: { from?: string; integrity?: string; only?: string; suffix?: string; licenceFile?: string; licenceAccepted?: string; wheel?: string; pdk?: string }) => {
     const [{ runLibAdd }, { getToken }, { jsonEnabled, emit, fail }, fs] = await Promise.all([
       import('./lib-command.js'),
       import('./credentials.js'),
       import('./output.js'),
       import('node:fs'),
     ]);
+    const { splitList } = await import('./lib-command.js');
+    const options = { from: raw.from, integrity: raw.integrity, only: splitList(raw.only), suffix: splitList(raw.suffix), licenceFile: raw.licenceFile, licenceAccepted: raw.licenceAccepted, wheel: raw.wheel, pdk: raw.pdk };
     const [baseUrl] = resolvePlatformUrl();
     const token = await getToken().catch(() => null);
     const json = jsonEnabled(program);

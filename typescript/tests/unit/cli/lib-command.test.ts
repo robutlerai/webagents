@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { addLib, describeLibResult, isLibSpec, npmPinsOf, runLibAdd, type LibFetch } from '../../../src/cli/lib-command';
+import { addLib, describeLibResult, extPinsOf, isLibSpec, libSpecSource, npmPinsOf, runLibAdd, splitList, type LibFetch } from '../../../src/cli/lib-command';
 
 type Call = { url: string; headers: Record<string, string>; body: unknown };
 
@@ -106,5 +106,73 @@ describe('runLibAdd', () => {
     expect((await runLibAdd(p.fetchImpl, 'u', 'tok', [], {}, t.io)).ok).toBe(false);
     expect((await runLibAdd(p.fetchImpl, 'u', 'tok', ['a@1.0.0', 'b@1.0.0'], { integrity: 'sha512-x' }, t.io)).ok).toBe(false);
     expect(p.calls).toHaveLength(0);
+  });
+});
+
+describe('other sources and choices', () => {
+  const C = 'b'.repeat(40);
+  it.each([
+    [`gh:OlofK/serv@${C}`, 'gh'],
+    [`hf:onnx-community/whisper-base@${C}`, 'hf'],
+    ['pypi:scikit-fem==11.0.0', 'pypi'],
+    ['pypi:numpy==2.0.0rc1', 'pypi'],
+  ])('%s is a %s spec', (s, src) => expect(libSpecSource(s)).toBe(src));
+  it.each(['gh:olofk/serv@main', 'gh:olofk/serv@v1.2.0', 'gh:olofk/serv@f200eb2e', `gh:olofk/serv@${'B'.repeat(40)}`, 'hf:org/repo@main', `pdk:sky130@${C}`, 'pypi:numpy>=2.0', 'pypi:numpy==2.*'])('%s is not: a full commit or an exact version only', (s) => expect(isLibSpec(s)).toBe(false));
+
+  it('a branch or tag is refused here, before anything is sent, and says why', async () => {
+    const p = platform(() => ({ status: 500, body: null }));
+    const r = await addLib(p.fetchImpl, 'https://robutler.ai', 'tok', 'gh:olofk/serv@main');
+    expect(r).toMatchObject({ ok: false, error: 'invalid_spec' });
+    expect(r.message).toMatch(/full 40-character commit/);
+    expect(p.calls).toHaveLength(0);
+  });
+
+  it('takes the gh:, pypi: and hf: pins whose key is the library, never pdk:', () => {
+    expect(
+      extPinsOf({
+        libs: {
+          'gh/olofk/serv': `gh:olofk/serv@${C}#${'a'.repeat(64)}`,
+          'pypi/scikit-fem': 'pypi:scikit_fem==11.0.0',
+          'model/onnx-community/whisper-base': `hf:onnx-community/whisper-base@${C}`,
+          'pdk/sky130_fd_sc_hd': `pdk:sky130_fd_sc_hd@${C}`,
+          'gh/someone/else': `gh:olofk/serv@${C}`,
+          three: 'npm:three@0.186.1',
+        },
+      }),
+    ).toEqual({ specs: [`gh:olofk/serv@${C}`, 'pypi:scikit_fem==11.0.0', `hf:onnx-community/whisper-base@${C}`], skipped: ['pdk/sky130_fd_sc_hd', 'gh/someone/else', 'three'] });
+  });
+
+  it('sends the choices as fields, and prints the full root, the served path and the pin under the library name', async () => {
+    const root = 'd'.repeat(64);
+    const p = platform(() => ({ status: 201, body: { status: 'released', root, library: 'gh/olofk/serv', served: `/lib/gh/olofk/serv/${root}/`, pin: `gh:olofk/serv@${C}`, license: 'ISC' } }));
+    const r = await addLib(p.fetchImpl, 'https://robutler.ai', 'tok', `gh:olofk/serv@${C}`, undefined, { only: ['rtl/'], suffix: ['.v'], licenceAccepted: undefined });
+    expect(p.calls[0].body).toEqual({ spec: `gh:olofk/serv@${C}`, only: ['rtl/'], suffix: ['.v'] });
+    expect(describeLibResult(r)).toBe(`gh:olofk/serv@${C}  added (ISC), release ${root}, served at /lib/gh/olofk/serv/${root}/. Pin it in widget.json: "libs": { "gh/olofk/serv": "gh:olofk/serv@${C}" }`);
+  });
+
+  it('an npm result prints the full root and its served path too', () => {
+    const root = 'c'.repeat(64);
+    expect(describeLibResult({ spec: 'three@0.186.1', ok: true, status: 'existing', root, library: 'npm/three', pin: 'npm:three@0.186.1' })).toBe(`three@0.186.1  already added, release ${root}, served at /lib/npm/three/${root}/. Pin it in widget.json: "libs": { "three": "npm:three@0.186.1" }`);
+  });
+
+  it('passes the platform\'s refusal through word for word', async () => {
+    const message = "this repository declares no file set (robutler-lib.json at that commit), so a platform admin picks one: 'robutler lib add gh:olofk/serv@bbbb --only <path prefix>,...', signed in as a platform admin. Nothing was added.";
+    const p = platform(() => ({ status: 422, body: { error: 'operator_only', message } }));
+    const r = await addLib(p.fetchImpl, 'https://robutler.ai', 'tok', `gh:olofk/serv@${C}`);
+    expect(describeLibResult(r)).toBe(`gh:olofk/serv@${C}  not added: ${message}`);
+  });
+
+  it('--from collects every kind of pin; a choice goes with exactly one library on the command line', async () => {
+    const t = io();
+    t.files.set('widget.json', JSON.stringify({ libs: { three: 'npm:three@0.186.1', 'gh/olofk/serv': `gh:olofk/serv@${C}`, shared: 'release/2' } }));
+    const p = platform((s) => ({ status: 200, body: { status: 'existing', root: 'e'.repeat(64), pin: s } }));
+    expect((await runLibAdd(p.fetchImpl, 'u', 'tok', [], { from: 'widget.json' }, t.io)).ok).toBe(true);
+    expect(p.calls.map((c) => (c.body as { spec: string }).spec)).toEqual(['three@0.186.1', `gh:olofk/serv@${C}`]);
+    expect(t.out.join('\n')).toContain('left alone: shared');
+    const q = platform(() => ({ status: 500, body: null }));
+    expect((await runLibAdd(q.fetchImpl, 'u', 'tok', [], { from: 'widget.json', only: ['a/'] }, io().io)).ok).toBe(false);
+    expect((await runLibAdd(q.fetchImpl, 'u', 'tok', ['a@1.0.0', 'b@1.0.0'], { licenceAccepted: 'X' }, io().io)).ok).toBe(false);
+    expect(q.calls).toHaveLength(0);
+    expect(splitList(' rtl/, cells/ ,')).toEqual(['rtl/', 'cells/']);
   });
 });

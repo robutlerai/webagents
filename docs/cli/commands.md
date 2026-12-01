@@ -94,7 +94,10 @@ git clone casfs://<project>         # a project as a git repository (git-remote-
 robutler app <command>              # your apps: create, link, push, status, release, hooks, secrets, logs, token (see Apps)
 robutler agent login <@agent|id>    # sign this device in as one of your agents; also logout, devices (see Sign a device in)
 webagents lib add littlejsengine@1.31.0   # add an npm package (exact version) as a library apps can pin
-webagents lib add --from widget.json      # every "npm:" pin an app declares; exits non-zero if any is refused
+webagents lib add pypi:scikit-fem==11.0.0 # a Python wheel, as published
+webagents lib add gh:olofk/serv@<commit>  # files of a git commit (full 40-character id), as the repository declares them
+webagents lib add hf:<org>/<repo>@<revision>   # files of a Hugging Face model revision, the same way
+webagents lib add --from widget.json      # every npm:, gh:, pypi: and hf: pin an app declares; exits non-zero if any is refused
 robutler lib create my-lib                # a library you own; not served until its first release
 robutler lib link my-lib you/my-lib --path lib   # connect its GitHub repository (finished in your browser)
 robutler lib push my-lib --ref v1.2.0     # read a tag of the library's repository as a release would; writes nothing
@@ -103,7 +106,24 @@ robutler lib transfer my-lib @someone     # hand the library to another person
 robutler package release|link|transfer <name>   # the same verbs for an app or a library, by its name
 ```
 
-`lib add` asks the platform to fetch the package from the npm registry and check it (the registry's sha512, an allowed licence, size limits) before it becomes a library. A version already added answers at once. `robutler app push` does the same for the app's `widget.json` before it sends any file. In CI, sign in with a platform key in `WEBAGENTS_TOKEN`.
+`lib add` asks the platform to fetch the library from its source and check it (the upstream's own hashes, an allowed licence, size limits) before it becomes a library. It prints the full release root, the address the release is served at (`/lib/<library>/<root>/`) and the pin to write in `widget.json`. A version already added answers at once, and the same version always gives the same root. `robutler app push` does the same for the npm pins of the app's `widget.json` before it sends any file. In CI, sign in with a platform key in `WEBAGENTS_TOKEN`.
+
+A git commit or a model revision is named by its full 40-character id; a branch, a tag or a short hash is refused, because it can point at different files tomorrow. Such a repository has no file set of its own, so the platform takes the one it declares at that commit in a `robutler-lib.json` at its top:
+
+```json
+{ "files": ["rtl/", "LICENSE"], "suffix": [".v"], "licence": "LICENSE" }
+```
+
+`files` lists up to 32 path prefixes (a model names its files one by one), `suffix` keeps only files with those endings and `licence` names the licence text (both for a git commit only). A repository without one can be added by a platform admin, who names the files instead. The options below are a platform admin's; anyone else is refused, with the reason, and the platform records every one of them with the release:
+
+```bash
+webagents lib add gh:<owner>/<repo>@<commit> --only cells/,lib/ --suffix .gds,.lef --licence-file docs/LICENSE
+webagents lib add gh:<owner>/<repo>@<commit> --only cells/ --pdk sky130_fd_sc_hd   # release the commit as a PDK
+webagents lib add pypi:<package>==<version> --wheel <file name>                      # another wheel than the default
+webagents lib add <spec> --licence-accepted "<licence name>"                         # terms outside the allowlist, read and accepted
+```
+
+These apply to the first release of a version only; a version that is already added keeps its files.
 
 `lib create` makes a library you own, under a name nobody holds yet (not another library's, an app listing's or a reserved word). `lib link` connects it to its GitHub repository: you finish it in the browser by installing the read-only Robutler App on the repository, which is how the repository is shown to be yours. `lib push` and `lib release` (the npm package's CLI) release a version tag of that repository. The platform reads the tag itself; the command never sends files. `push` shows the commit, the files, the peers (each must already be served) and the root, and writes nothing. `release` shows the same, then releases exactly that commit. A release moves forward only: a tag that is not newer than the ones the library was released from is refused. Only a person signed in with `robutler login` can run them, and only the library's owner or a platform admin; the platform's own libraries, such as `shared`, are its admins'. A tag pushed to the linked repository releases it the same way from CI. `lib transfer` hands the library on: its releases, and every app that pins them, are unchanged, and the new owner links their own repository before the next release. `robutler package` runs the same verbs for an app or a library by name; an app is transferred by the platform, not from here.
 
