@@ -7,7 +7,7 @@ or **[rs]** (the Rust crates).
 Entries describe each change in terms of what a developer has to edit, because
 most of them are breaking.
 
-## Unreleased
+## 0.3.11 (2026-12-01)
 
 ### Added
 
