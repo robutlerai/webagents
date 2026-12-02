@@ -11,6 +11,18 @@ most of them are breaking.
 
 ### Added
 
+- **`robutler` says when npm's global bin folder is not on PATH** [ts]. Some
+  ways of installing Node leave that folder off PATH, so `robutler` was
+  "command not found" right after `npm install -g robutler`. `robutler doctor`
+  (and `webagents doctor`) now has a `command` line saying whether the folder
+  is on PATH, with the line that adds it for bash, zsh or fish; through
+  `npx robutler@latest doctor` it asks `npm prefix -g`. Run by its full path
+  from such an install, `robutler` says so once on stderr, only at a
+  terminal and never on CI. No install script: npm 11 warns about every one
+  in a global install. The install pages and the `robutler` README have a
+  "command not found" section.
+- **`robutler doctor`** [both]. Passed to the main CLI, like `login` and
+  `whoami`, and listed in `robutler --help`.
 - **`robutler agent login`, `logout`, `devices`** [both]. Sign a device in as
   one of your agents. The device makes a new Ed25519 key, shows a short code
   and the key's fingerprint, and waits; the agent's owner allows it in a

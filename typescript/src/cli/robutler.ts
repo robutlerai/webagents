@@ -108,8 +108,31 @@ async function runAgentCommand(argv: string[]): Promise<number> {
   });
 }
 
+/**
+ * Run from a global install that PATH does not reach (2026-12-01,
+ * `path-hint.ts`): say so once, on stderr, with the line that fixes it.
+ * Someone who got here by the full path is the one who will next type
+ * `robutler` in a new terminal and get "command not found".
+ */
+async function pathHint(): Promise<void> {
+  try {
+    const [{ hintOnce }, { globalDir }, { fileURLToPath }, nodePath] = await Promise.all([
+      import('./path-hint.js'),
+      import('./config-store.js'),
+      import('node:url'),
+      import('node:path'),
+    ]);
+    hintOnce(fileURLToPath(import.meta.url), nodePath.join(globalDir(), 'path-hint-seen'), (text) => process.stderr.write(text), {
+      isTTY: Boolean(process.stderr.isTTY),
+    });
+  } catch {
+    // A hint never stops the command.
+  }
+}
+
 async function main(): Promise<void> {
   const command = robutlerCommand(process.argv.slice(2));
+  if (command.kind !== 'help' && command.kind !== 'error') await pathHint();
   if (command.kind === 'help') {
     console.log(USAGE);
     process.exit(0);

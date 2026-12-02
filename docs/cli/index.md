@@ -31,6 +31,21 @@ the assistant that comes with WebAgents. With Homebrew,
 `brew install robutlerai/tap/robutler` installs the same two commands under
 the other name; install one of the two, not both.
 
+### If `webagents` is "command not found"
+
+npm puts the command in its global bin folder, and some ways of installing Node (unpacked by hand, some version
+managers) leave that folder off your PATH. Put it on PATH for this terminal:
+
+```bash
+export PATH="$(npm prefix -g)/bin:$PATH"
+```
+
+Add the same line to `~/.bashrc` or `~/.zshrc` so new terminals find it too (fish: `fish_add_path (npm prefix -g)/bin`).
+On Windows, add the folder `npm prefix -g` prints to your Path, then open a new terminal.
+
+`npx webagents@latest doctor` checks this and prints the line for your shell. To use the CLI without installing it,
+put `npx webagents@latest` where the commands here say `webagents`.
+
 ## Everyday Commands
 
 ```bash

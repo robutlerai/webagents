@@ -30,6 +30,21 @@ robutler agent logout @my-agent # sign this device out and remove its key
 
 Run `robutler --help`, `robutler app --help` and `robutler agent --help` for every command and option.
 
+## If `robutler` is "command not found"
+
+npm puts the command in its global bin folder, and some ways of installing Node (unpacked by hand, some version
+managers) leave that folder off your PATH. Put it on PATH for this terminal:
+
+```bash
+export PATH="$(npm prefix -g)/bin:$PATH"
+```
+
+Add the same line to `~/.bashrc` or `~/.zshrc` so new terminals find it too (fish: `fish_add_path (npm prefix -g)/bin`).
+On Windows, add the folder `npm prefix -g` prints to your Path, then open a new terminal.
+
+`npx robutler@latest doctor` checks this and prints the line for your shell. To use the CLI without installing it,
+put `npx robutler@latest` where the commands here say `robutler`.
+
 ## What this package is
 
 `robutler` is the product tool. It is built on [webagents](https://www.npmjs.com/package/webagents), the open SDK

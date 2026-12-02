@@ -31,6 +31,7 @@ Options:
   robutler agent <command> ...       Sign a device in as an agent: login, logout, devices
   robutler files <command> ...       Your files: ls, stat, get, put, rm, mv, cp, mkdir, log, diff, restore, share, trash, search, projects
   robutler lib add <pkg>@<version>   Add an npm package as a library apps can pin (--from widget.json for all)
+  robutler doctor                    Check this setup, including whether \`robutler\` is on PATH
 
 For the full command surface, use \`webagents\`.
 `;
@@ -50,7 +51,7 @@ export type RobutlerCommand =
   | { kind: 'package'; argv: string[] };
 
 /** The main CLI's commands `robutler` offers under their own names. */
-const PASSED_THROUGH: ReadonlySet<string> = new Set(['files', 'cas', 'lib', 'login', 'logout', 'whoami']);
+const PASSED_THROUGH: ReadonlySet<string> = new Set(['files', 'cas', 'doctor', 'lib', 'login', 'logout', 'whoami']);
 
 /** What `robutler <argv>` means. Refuses what it does not know, rather than ignoring it. */
 export function robutlerCommand(argv: string[]): RobutlerCommand {

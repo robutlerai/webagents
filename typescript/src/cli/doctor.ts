@@ -60,6 +60,10 @@ export async function runChecks(options: DoctorOptions = {}): Promise<Check[]> {
     detail: `Node ${process.versions.node}`,
     ...(major >= 22 ? {} : { fix: 'Install Node 22 or later.' }),
   });
+  // Whether the command npm linked is reachable (2026-12-01, `path-hint.ts`):
+  // only for a global install, so a checkout or npx run has no such line.
+  const command = await commandLine();
+  if (command) checks.push(command);
   // Before anything reads the keychain (the agent's keys, the sign-in):
   // whether the NEXT use will ask is a fact about now, and the reads below
   // may answer it (keychain-ux, 2026-09-27).
@@ -146,6 +150,36 @@ export async function runChecks(options: DoctorOptions = {}): Promise<Check[]> {
       : { name: 'config', status: 'ok', detail: 'valid' },
   );
   return checks;
+}
+
+/**
+ * The `command` line (2026-12-01): whether npm's global bin folder, where this
+ * install's `robutler` is, is on PATH, and the line that puts it there. A
+ * TypeScript-only check: pip's scripts folder is the Python CLI's own case.
+ */
+async function commandLine(): Promise<Check | undefined> {
+  try {
+    const { fileURLToPath } = await import('node:url');
+    const { commandCheck, commandFacts, commandFactsAt, isNpxRun, systemPathIo } = await import('./path-hint.js');
+    const io = systemPathIo();
+    const file = fileURLToPath(import.meta.url);
+    let facts = commandFacts(file, io);
+    // `npx robutler@latest doctor`, the docs' way in when `robutler` is not
+    // found: npx's copy is not the install, so ask npm where its globals are.
+    if (!facts && isNpxRun(file)) {
+      const { execFileSync } = await import('node:child_process');
+      const prefix = execFileSync(io.platform === 'win32' ? 'npm.cmd' : 'npm', ['prefix', '-g'], {
+        encoding: 'utf8',
+        timeout: 10_000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        shell: io.platform === 'win32',
+      }).trim();
+      facts = prefix ? commandFactsAt(prefix, io) : null;
+    }
+    return facts ? commandCheck(facts, io) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
