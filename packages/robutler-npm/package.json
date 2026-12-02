@@ -1,6 +1,6 @@
 {
   "name": "robutler",
-  "version": "0.3.12",
+  "version": "0.3.13",
   "description": "The Robutler command line: chat with your assistant, and create, push and release your apps",
   "type": "module",
   "bin": {
@@ -31,7 +31,7 @@
     "url": "https://github.com/robutlerai/webagents/issues"
   },
   "dependencies": {
-    "webagents": "0.3.12"
+    "webagents": "0.3.13"
   },
   "engines": {
     "node": ">=22.0.0"
