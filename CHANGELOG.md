@@ -23,6 +23,13 @@ most of them are breaking.
   "command not found" section.
 - **`robutler doctor`** [both]. Passed to the main CLI, like `login` and
   `whoami`, and listed in `robutler --help`.
+- **`webagents lib add` takes the other sources and the admin choices** [py].
+  `pypi:<package>==<version>`, `gh:<owner>/<repo>@<commit>` and
+  `hf:<org>/<repo>@<revision>`, `--from widget.json` collecting every such
+  pin, and `--only`, `--suffix`, `--licence-file`, `--licence-accepted`,
+  `--wheel` and `--pdk` for a platform admin, as the TypeScript CLI took them
+  in 0.3.12: the same request, the same words, and the full release root and
+  served path in the line it prints.
 - **`robutler agent login`, `logout`, `devices`** [both]. Sign a device in as
   one of your agents. The device makes a new Ed25519 key, shows a short code
   and the key's fingerprint, and waits; the agent's owner allows it in a

@@ -5,7 +5,19 @@ from typing import Any, Dict, List, Tuple
 
 import pytest
 
-from webagents.cli.lib_command import LibAddIo, add_lib, describe_lib_result, is_lib_spec, npm_pins_of, run_lib_add
+from webagents.cli.lib_command import (
+    LibAddChoices,
+    LibAddIo,
+    LibAddResult,
+    add_lib,
+    describe_lib_result,
+    ext_pins_of,
+    is_lib_spec,
+    lib_spec_source,
+    npm_pins_of,
+    run_lib_add,
+    split_list,
+)
 
 
 def platform(answer):
@@ -83,6 +95,117 @@ def test_run_lib_add_refusals():
     assert not run_lib_add(post, "u", "tok", [], None, None, io)
     assert not run_lib_add(post, "u", "tok", ["a@1.0.0", "b@1.0.0"], None, "sha512-x", io)
     assert calls == []
+
+
+# Other sources and the admin choices (2026-12-01): the cases of lib-command.test.ts "other sources and choices", so the
+# two CLIs send the same request and print the same line.
+C = "b" * 40
+
+
+@pytest.mark.parametrize("s,src", [(f"gh:OlofK/serv@{C}", "gh"), (f"hf:onnx-community/whisper-base@{C}", "hf"), ("pypi:scikit-fem==11.0.0", "pypi"), ("pypi:numpy==2.0.0rc1", "pypi")])
+def test_other_sources(s, src):
+    assert lib_spec_source(s) == src
+
+
+@pytest.mark.parametrize("s", ["gh:olofk/serv@main", "gh:olofk/serv@v1.2.0", "gh:olofk/serv@f200eb2e", "gh:olofk/serv@" + "B" * 40, "hf:org/repo@main", f"pdk:sky130@{C}", "pypi:numpy>=2.0", "pypi:numpy==2.*"])
+def test_a_full_commit_or_an_exact_version_only(s):
+    assert not is_lib_spec(s)
+
+
+def test_a_branch_or_tag_is_refused_before_anything_is_sent():
+    calls, post = platform(lambda s: (500, None, {}))
+    r = add_lib(post, "https://robutler.ai", "tok", "gh:olofk/serv@main")
+    assert (r.ok, r.error) == (False, "invalid_spec")
+    assert "full 40-character commit" in r.message
+    assert calls == []
+
+
+def test_ext_pins_of_takes_pins_keyed_by_their_library_never_pdk():
+    manifest = {
+        "libs": {
+            "gh/olofk/serv": f"gh:olofk/serv@{C}#" + "a" * 64,
+            "pypi/scikit-fem": "pypi:scikit_fem==11.0.0",
+            "model/onnx-community/whisper-base": f"hf:onnx-community/whisper-base@{C}",
+            "pdk/sky130_fd_sc_hd": f"pdk:sky130_fd_sc_hd@{C}",
+            "gh/someone/else": f"gh:olofk/serv@{C}",
+            "three": "npm:three@0.186.1",
+        }
+    }
+    assert ext_pins_of(manifest) == (
+        [f"gh:olofk/serv@{C}", "pypi:scikit_fem==11.0.0", f"hf:onnx-community/whisper-base@{C}"],
+        ["pdk/sky130_fd_sc_hd", "gh/someone/else", "three"],
+    )
+
+
+def test_choices_are_sent_as_fields_and_the_line_has_the_full_root_and_served_path():
+    root = "d" * 64
+    calls, post = platform(lambda s: (201, {"status": "released", "root": root, "library": "gh/olofk/serv", "served": f"/lib/gh/olofk/serv/{root}/", "pin": f"gh:olofk/serv@{C}", "license": "ISC"}, {}))
+    r = add_lib(post, "https://robutler.ai", "tok", f"gh:olofk/serv@{C}", None, LibAddChoices(only=["rtl/"], suffix=[".v"], licence_accepted=None))
+    assert calls[0][2] == {"spec": f"gh:olofk/serv@{C}", "only": ["rtl/"], "suffix": [".v"]}
+    assert describe_lib_result(r) == f'gh:olofk/serv@{C}  added (ISC), release {root}, served at /lib/gh/olofk/serv/{root}/. Pin it in widget.json: "libs": {{ "gh/olofk/serv": "gh:olofk/serv@{C}" }}'
+
+
+def test_every_choice_has_the_typescript_field_name():
+    choices = LibAddChoices(only=["a/"], suffix=[".v"], licence_file="LICENSE", licence_accepted="CERN-OHL-S-2.0", wheel="x.whl", pdk="sky130")
+    assert choices.as_fields() == {"only": ["a/"], "suffix": [".v"], "licenceFile": "LICENSE", "licenceAccepted": "CERN-OHL-S-2.0", "wheel": "x.whl", "pdk": "sky130"}
+    assert LibAddChoices(only=[]).as_fields() == {}
+
+
+def test_an_npm_result_prints_the_full_root_and_its_served_path():
+    root = "c" * 64
+    r = LibAddResult("three@0.186.1", True, status="existing", root=root, library="npm/three", pin="npm:three@0.186.1")
+    assert describe_lib_result(r) == f'three@0.186.1  already added, release {root}, served at /lib/npm/three/{root}/. Pin it in widget.json: "libs": {{ "three": "npm:three@0.186.1" }}'
+
+
+def test_a_declared_file_set_is_said():
+    r = LibAddResult(f"gh:olofk/serv@{C}", True, status="released", root="e" * 64, library="gh/olofk/serv", declared=True)
+    assert ", files as the repository declares them in robutler-lib.json, release " in describe_lib_result(r)
+    assert r.as_json()["declared"] is True
+
+
+def test_the_platform_refusal_is_passed_through_word_for_word():
+    message = "this repository declares no file set (robutler-lib.json at that commit), so a platform admin picks one. Nothing was added."
+    _, post = platform(lambda s: (422, {"error": "operator_only", "message": message}, {}))
+    r = add_lib(post, "https://robutler.ai", "tok", f"gh:olofk/serv@{C}")
+    assert describe_lib_result(r) == f"gh:olofk/serv@{C}  not added: {message}"
+
+
+def test_from_collects_every_kind_and_a_choice_goes_with_one_library_only():
+    files = {"widget.json": json.dumps({"libs": {"three": "npm:three@0.186.1", "gh/olofk/serv": f"gh:olofk/serv@{C}", "shared": "release/2"}})}
+    out: List[str] = []
+    calls, post = platform(lambda s: (200, {"status": "existing", "root": "e" * 64, "pin": s}, {}))
+    assert run_lib_add(post, "u", "tok", [], "widget.json", None, LibAddIo(out=out.append, err=lambda l: None, read_file=lambda p: files[p]))
+    assert [c[2]["spec"] for c in calls] == ["three@0.186.1", f"gh:olofk/serv@{C}"]
+    assert any("left alone: shared" in l for l in out)
+    calls2, post2 = platform(lambda s: (500, None, {}))
+    quiet = LibAddIo(out=lambda l: None, err=lambda l: None, read_file=lambda p: files[p])
+    assert not run_lib_add(post2, "u", "tok", [], "widget.json", None, quiet, LibAddChoices(only=["a/"]))
+    assert not run_lib_add(post2, "u", "tok", ["a@1.0.0", "b@1.0.0"], None, None, quiet, LibAddChoices(licence_accepted="X"))
+    assert calls2 == []
+    assert split_list(" rtl/, cells/ ,") == ["rtl/", "cells/"]
+
+
+def test_the_command_takes_the_choices(monkeypatch):
+    from typer.testing import CliRunner
+
+    import webagents.cli.config_store as config_store
+    import webagents.cli.credentials as credentials
+    import webagents.cli.lib_command as lib_command
+    from webagents.cli import main as cli_main
+
+    seen: List[Any] = []
+
+    def fake_run(post, base_url, token, args, from_file, integrity, io, choices=None):
+        seen.append((base_url, token, args, choices))
+        return True
+
+    # No keychain and no platform: the command is only asked to hand the options over.
+    monkeypatch.setattr(lib_command, "run_lib_add", fake_run)
+    monkeypatch.setattr(credentials, "get_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(config_store, "resolve_platform_url", lambda *a, **k: ("https://robutler.ai", "test"))
+    result = CliRunner().invoke(cli_main.app, ["lib", "add", f"gh:olofk/serv@{C}", "--only", "rtl/,cells/", "--suffix", ".v", "--licence-file", "LICENSE", "--licence-accepted", "ISC", "--pdk", "x"])
+    assert result.exit_code == 0, result.output
+    assert seen == [("https://robutler.ai", "tok", [f"gh:olofk/serv@{C}"], LibAddChoices(only=["rtl/", "cells/"], suffix=[".v"], licence_file="LICENSE", licence_accepted="ISC", wheel=None, pdk="x"))]
 
 
 # `lib create|link|transfer|push|release` live in the TypeScript CLI only (2026-12-01). This CLI declares them with the

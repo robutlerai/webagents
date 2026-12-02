@@ -583,21 +583,27 @@ def files(
         emit({"result": result})
 
 
-lib_app = typer.Typer(help="Libraries apps can pin: add npm packages; create, link, release and transfer a library", no_args_is_help=True, cls=commander_group())
+lib_app = typer.Typer(help="Libraries apps can pin: add third-party libraries; create, link, release and transfer a library", no_args_is_help=True, cls=commander_group())
 app.add_typer(lib_app, name="lib")
 
 
 @lib_app.command("add", cls=CommanderCommand)
 def lib_add(
     ctx: typer.Context,
-    specs: Optional[List[str]] = typer.Argument(None, help="<package>@<exact version>, one or more"),
-    from_file: Optional[str] = typer.Option(None, "--from", metavar="<file>", help='Add every "npm:" pin in this widget.json'),
-    integrity: Optional[str] = typer.Option(None, "--integrity", metavar="<sha512>", help="The sha512 from a lockfile, as a second check (one package only)"),
+    specs: Optional[List[str]] = typer.Argument(None, help="<package>@<exact version>, pypi:<package>==<version>, gh:<owner>/<repo>@<commit> or hf:<org>/<repo>@<revision>"),
+    from_file: Optional[str] = typer.Option(None, "--from", metavar="<file>", help="Add every npm:, gh:, pypi: and hf: pin in this widget.json"),
+    integrity: Optional[str] = typer.Option(None, "--integrity", metavar="<sha512>", help="The sha512 from a lockfile, as a second check (one npm package only)"),
+    only: Optional[str] = typer.Option(None, "--only", metavar="<list>", help="Platform admins: the files to take, as path prefixes separated by commas (npm, gh:, hf:)"),
+    suffix: Optional[str] = typer.Option(None, "--suffix", metavar="<list>", help="Platform admins: keep only files ending in one of these, separated by commas (gh:)"),
+    licence_file: Optional[str] = typer.Option(None, "--licence-file", metavar="<path>", help="Platform admins: where the licence text is in the repository (gh:)"),
+    licence_accepted: Optional[str] = typer.Option(None, "--licence-accepted", metavar="<name>", help="Platform admins: a licence outside the allowlist that you read and accepted; the release records it"),
+    wheel: Optional[str] = typer.Option(None, "--wheel", metavar="<file>", help="Platform admins: the wheel to take, by file name (pypi:)"),
+    pdk: Optional[str] = typer.Option(None, "--pdk", metavar="<name>", help="Platform admins: release the commit as the PDK pdk/<name> (gh:)"),
 ) -> None:
-    """Add npm packages (exact versions) as libraries, or every npm pin of an app with --from widget.json"""
+    """Add third-party libraries (npm, pypi:, gh:, hf:; exact versions and full commits), or every such pin of an app with --from widget.json"""
     from .config_store import resolve_platform_url
     from .credentials import get_token
-    from .lib_command import LibAddIo, run_lib_add, urllib_post
+    from .lib_command import LibAddChoices, LibAddIo, run_lib_add, split_list, urllib_post
     from .output import emit, fail
 
     json_out = _json_enabled(ctx)
@@ -612,7 +618,8 @@ def lib_add(
             print(line, file=sys.stderr)
 
     io = LibAddIo(out=out, err=err, read_file=lambda p: Path(p).read_text(encoding="utf-8"))
-    ok = run_lib_add(urllib_post, base_url, get_token(), list(specs or []), from_file, integrity, io)
+    choices = LibAddChoices(only=split_list(only), suffix=split_list(suffix), licence_file=licence_file, licence_accepted=licence_accepted, wheel=wheel, pdk=pdk)
+    ok = run_lib_add(urllib_post, base_url, get_token(), list(specs or []), from_file, integrity, io, choices)
     if json_out:
         if not ok:
             fail("lib_add_refused", "; ".join(f"{r.spec}: {r.message or r.error}" for r in io.results if not r.ok) or "nothing was added")
