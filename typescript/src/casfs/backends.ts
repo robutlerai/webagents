@@ -24,6 +24,8 @@ export interface CasBackend {
   readRange(sha: string, start: number, end: number): Promise<Uint8Array>;
   /** Store a blob that hashes to `sha` (the caller has hashed it). */
   put(bytes: Uint8Array, sha: string): Promise<void>;
+  /** Store a blob read in slices, never whole in memory (`CasProject.writeSource`). Optional: without it the slices are joined and `put`. */
+  putSource?(src: ResumableSource, sha: string): Promise<void>;
 }
 
 /** Content-addressed bytes kept on this machine for every project and mount: chunks, small files, manifests. */
@@ -200,5 +202,9 @@ export class PlatformBackend implements CasBackend {
       return;
     }
     await this.api.json(this.projectId, `/blobs/${sha}`, { method: 'PUT', headers: { 'content-type': 'application/octet-stream' }, body: bytes as unknown as BodyInit });
+  }
+  async putSource(src: ResumableSource, sha: string): Promise<void> {
+    if (src.size > RESUMABLE_AFTER) return this.api.uploadResumable(this.projectId, sha, src);
+    return this.put(await src.slice(0, src.size), sha);
   }
 }

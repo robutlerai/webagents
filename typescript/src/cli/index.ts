@@ -5,7 +5,7 @@
  * Full command-line interface for WebAgents (17 command groups).
  */
 
-import { Command } from 'commander';
+import { Command, Help } from 'commander';
 import {
   ConfigStore,
   DEFAULTS,
@@ -817,36 +817,78 @@ program
     console.log(result.totals);
   });
 
+/**
+ * `robutler files`: your files on Robutler, text and binary (src/cli/files-command.ts). `cas` is the earlier name and
+ * still works as an alias; the help lists `files` (the Robutler section, shared with the Python CLI in
+ * python/tests/fixtures/cli/help_groups.json, whose `files` takes the same words).
+ */
 program
-  .command('cas')
-  .description('Project files on Robutler: ls, cat, mounts, mount, unmount, update')
-  .argument('<command>', 'ls, cat, mounts, mount, unmount or update')
-  .argument('[args...]', 'A <project>[:<path>] target, then a path and a source where the command takes them')
+  .command('files')
+  .alias('cas')
+  .description('Your files on Robutler: ls, stat, get, put, rm, mv, cp, mkdir, log, diff, restore, share, trash, search, projects')
+  .argument('<command>', 'ls, stat, cat, get, put, rm, mv, cp, mkdir, log, diff, restore, mounts, mount, unmount, update, projects, project, search, share, unshare, shares, trash, untrash, open')
+  .argument('[args...]', 'A <project>[:<path>] target or a file id, then what the command takes')
+  .option('-o, --output <file>', 'get, cat: write the bytes to this file')
+  .option('-m, --message <text>', 'put, rm, mv, cp, mkdir, restore: the commit message')
+  .option('-n, --count <n>', 'log: how many versions (default 20)')
+  .option('--with <who>', 'share, unshare: @name or an account id')
+  .option('--role <role>', 'share: viewer or editor (default viewer)')
+  .option('--public', 'share: anyone with the link can view; unshare: turn the link off')
+  .option('--listed', 'share --public: also public, not only by link')
+  .option('--shared', 'projects: include projects shared with you')
+  .option('--parent <id>', 'project create: the folder to make it in')
   .option('--pdk <pkg>', 'mount: a published PDK, as <pkg> or <pkg>@<version>')
   .option('--root <sha>', 'mount, update: the root to pin')
-  .action(async (sub: string, args: string[], options: { pdk?: string; root?: string }) => {
-    const [{ CasFs }, { DirChunkCache, localPackageBackend }, { runCas }, { getToken }, { jsonEnabled, emit, fail }] = await Promise.all([
+  .action(async (sub: string, args: string[], options: import('./files-command.js').FilesOptions) => {
+    const [{ CasFs }, { DirChunkCache, localPackageBackend }, { runFiles, ContentApi }, { getToken }, { jsonEnabled, emit, fail }, fsp, fsNode, streamP] = await Promise.all([
       import('../casfs/index.js'),
       import('../casfs/local.js'),
-      import('./cas-command.js'),
+      import('./files-command.js'),
       import('./credentials.js'),
       import('./output.js'),
+      import('node:fs/promises'),
+      import('node:fs'),
+      import('node:stream/promises'),
     ]);
     const [baseUrl] = resolvePlatformUrl();
     const token = await getToken().catch(() => null);
     const casFs = CasFs.platform({ baseUrl, token, cache: new DirChunkCache() });
     casFs.opts.localPackage = localPackageBackend;
+    const api = new ContentApi({ baseUrl, token });
     const json = jsonEnabled(program);
     try {
-      const out = await runCas(casFs, sub, args ?? [], options, {
+      const out = await runFiles(casFs, api, sub, args ?? [], options, {
         out: (line) => (json ? undefined : console.log(line)),
         write: (bytes) => (json ? undefined : process.stdout.write(bytes)),
+        readFile: async (p) => new Uint8Array(await fsp.readFile(p)),
+        openFile: async (p) => {
+          const fh = await fsp.open(p, 'r');
+          const { size } = await fh.stat();
+          return {
+            size,
+            slice: async (start, end) => {
+              const buf = new Uint8Array(end - start);
+              let got = 0;
+              while (got < buf.length) {
+                const { bytesRead } = await fh.read(buf, got, buf.length - got, start + got);
+                if (bytesRead === 0) throw new Error(`${p} changed while it was being uploaded`);
+                got += bytesRead;
+              }
+              return buf;
+            },
+            close: () => fh.close(),
+          };
+        },
+        writeFile: async (p, parts) => {
+          const { Readable } = await import('node:stream');
+          await streamP.pipeline(Readable.from(parts), fsNode.createWriteStream(p));
+        },
       });
       if (json) emit({ result: out });
     } catch (e) {
       const err = e as { code?: string; message?: string };
       if (json) {
-        fail(err.code ?? 'cas_failed', err.message ?? String(e));
+        fail(err.code ?? 'files_failed', err.message ?? String(e));
         return;
       }
       console.error(err.message ?? String(e));
@@ -1658,7 +1700,7 @@ const HELP_GROUPS: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['Chat:', ['chat']],
   ['Build:', ['init', 'skills', 'mcp', 'cron', 'doctor']],
   ['Run:', ['serve', 'daemon', 'acp']],
-  ['Robutler:', ['login', 'logout', 'whoami', 'publish', 'link', 'unlink', 'budget', 'cas', 'lib']],
+  ['Robutler:', ['login', 'logout', 'whoami', 'publish', 'link', 'unlink', 'budget', 'files', 'lib']],
   ['This machine:', ['conversations', 'secrets', 'models', 'sandbox', 'config', 'help']],
 ];
 {
@@ -1672,6 +1714,15 @@ const HELP_GROUPS: ReadonlyArray<readonly [string, readonly string[]]> = [
   // `help [command]` joins the last section rather than a "Commands:" of its own.
   program.commandsGroup(HELP_GROUPS[HELP_GROUPS.length - 1][0]).helpCommand(true);
 }
+// The root help lists a command by its name alone, as the Python CLI does: `files`, where commander would write
+// `files|cas`. The alias still works (`robutler cas ls`), and `robutler files -h` still names it.
+program.configureHelp({
+  subcommandTerm: (cmd) => {
+    const term = new Help().subcommandTerm(cmd);
+    const alias = cmd.aliases()[0];
+    return alias ? term.replace(`${cmd.name()}|${alias}`, cmd.name()) : term;
+  },
+});
 
 /**
  * A FIRST WORD THAT NAMES NO COMMAND IS A MISTYPED COMMAND (2026-09-24).

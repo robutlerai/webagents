@@ -88,8 +88,8 @@ webagents publish [path]            # create the agent, or update the linked one
 webagents publish --dry-run         # show what would be sent; needs no sign-in
 webagents publish --yes             # create without asking
 webagents budget <token_id>         # the budget tree of a run's payment token
-webagents cas ls <project>[:<path>] # a project's files; also cat, mounts, mount, unmount, update
-webagents cas mount <project> --pdk sky130A   # mount a published PDK at pdk/sky130A@<version>
+webagents files ls <project>[:<path>]   # your files: also get, put, rm, mv, cp, mkdir, log, diff, restore, share, trash, search (see Project Files); `cas` is its older name and still works
+webagents files mount <project> --pdk sky130A   # mount a published PDK at pdk/sky130A@<version>
 git clone casfs://<project>         # a project as a git repository (git-remote-casfs); pushes land on your own branch
 robutler app <command>              # your apps: create, link, push, status, release, hooks, secrets, logs, token (see Apps)
 robutler agent login <@agent|id>    # sign this device in as one of your agents; also logout, devices (see Sign a device in)

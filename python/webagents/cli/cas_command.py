@@ -1,4 +1,4 @@
-"""``webagents cas`` / ``robutler cas``: CASFS projects from the command line.
+"""``robutler files`` (also ``cas``): CASFS projects from the command line.
 
 ::
 
@@ -20,6 +20,9 @@ import re
 from typing import Any, Callable, Dict, List, Optional
 
 from ..casfs import CasError, CasFs
+
+#: The `files` commands the TypeScript CLI has and this one does not yet; the two declare the same words.
+_TS_ONLY = frozenset({"stat", "get", "put", "rm", "mv", "cp", "mkdir", "log", "diff", "restore", "projects", "project", "search", "share", "unshare", "shares", "trash", "untrash", "open"})
 
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 
@@ -95,4 +98,6 @@ async def run_cas(fs: CasFs, sub: str, args: List[str], root: Optional[str], pdk
         r = await (await fs.open(t["project"])).update_mount(args[1] if len(args) > 1 else "", root)
         out(f"{r['path']}: {r['from'][:12]} -> {r['entry']['root'][:12]}")
         return r
-    raise CasError("Cas:PathInvalid", f"unknown cas command {sub}: ls, cat, mounts, mount, unmount, update")
+    if sub in _TS_ONLY:
+        raise CasError("Files:NotInPython", f"`files {sub}` is in the TypeScript CLI (npm package webagents); this CLI has ls, cat, mounts, mount, unmount, update")
+    raise CasError("Cas:PathInvalid", f"unknown files command {sub}: ls, cat, mounts, mount, unmount, update")

@@ -354,7 +354,7 @@ async function copyStarter(ctx: Ctx, appId: string): Promise<string[]> {
       copied.push(rel);
     }
   } catch (error) {
-    ctx.say(`The starter files were not copied into this folder (${cleanWithout((error as Error)?.message, ctx.api.token ? [ctx.api.token] : []) || 'no reason given'}). \`robutler cas cat ${appId}:<file>\` reads them one by one.`);
+    ctx.say(`The starter files were not copied into this folder (${cleanWithout((error as Error)?.message, ctx.api.token ? [ctx.api.token] : []) || 'no reason given'}). \`robutler files cat ${appId}:<file>\` reads them one by one.`);
   }
   return copied;
 }
@@ -489,7 +489,7 @@ async function push(ctx: Ctx, words: string[]): Promise<unknown> {
       throw new AppCliError(
         'declared_file_missing',
         `widget.json names ${wouldBreak.map((r) => clean(r, 200)).join(', ')}, which this folder does not have, so a push would delete ${wouldBreak.length === 1 ? 'it' : 'them'} from the app. Nothing was sent.`,
-        `Put the file${wouldBreak.length === 1 ? '' : 's'} back (\`robutler cas cat ${app.id}:<file>\`), remove ${wouldBreak.length === 1 ? 'it' : 'them'} from widget.json, or push with --keep-extra.`,
+        `Put the file${wouldBreak.length === 1 ? '' : 's'} back (\`robutler files cat ${app.id}:<file>\`), remove ${wouldBreak.length === 1 ? 'it' : 'them'} from widget.json, or push with --keep-extra.`,
       );
     }
     // The npm packages widget.json pins are added next (portal POST /api/libraries/vendor, the same request as

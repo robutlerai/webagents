@@ -1,5 +1,6 @@
 /**
- * `webagents cas` / `robutler cas`: CASFS projects from the command line.
+ * `webagents cas` / `robutler cas`: CASFS projects from the command line (the read and mount half of
+ * `robutler files`, src/cli/files-command.ts, which runs these for the same subcommands).
  *
  *   cas ls <project>[:<path>]
  *   cas cat <project>:<path>

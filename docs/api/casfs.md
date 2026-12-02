@@ -111,17 +111,47 @@ A `source` is `{ "kind": "project", "id": "<project id>" }` or `{ "kind": "pdk",
 
 ## Command line
 
+`robutler files` works on a project by its id, `<project>[:<path>]`:
+
 ```bash
-robutler cas ls <project>[:<path>]
-robutler cas cat <project>:<path>
-robutler cas mounts <project>
-robutler cas mount <project> <path> project:<id> [--root <sha>]
-robutler cas mount <project> --pdk sky130A[@<version>]
-robutler cas unmount <project> <path>
-robutler cas update <project> <path> [--root <sha>]
+robutler files ls <project>[:<path>]
+robutler files stat <project>:<path>
+robutler files get <project>:<path> [-o <file>]      # cat is the same; binary safe
+robutler files put <local file> <project>:<path>     # a path ending in / keeps the file's name
+robutler files rm <project>:<path>
+robutler files mv <project>:<from> <to>
+robutler files cp <project>:<from> <to>
+robutler files mkdir <project>:<path>
+robutler files log <project> [-n <count>]
+robutler files diff <project>[:<path>] <version> [<version>]
+robutler files restore <project> <version>
+robutler files mounts <project>
+robutler files mount <project> <path> project:<id> [--root <sha>]
+robutler files mount <project> --pdk sky130A[@<version>]
+robutler files unmount <project> <path>
+robutler files update <project> <path> [--root <sha>]
 ```
 
-`webagents cas ...` is the same command. With `--json`, each prints one JSON document. Reads are cached in `~/.cache/robutler/casfs` (or `$XDG_CACHE_HOME/robutler/casfs`).
+Each change is one commit, and `-m <message>` names it. A removed file stays in the history: `files diff` and `files restore` reach it. A version is its root hash, a unique prefix of at least six characters, or its number in `files log`. `restore` makes that version current as a new version; nothing in between is lost. Files larger than 64 MB upload in resumable chunks.
+
+Files, folders and projects by their id:
+
+```bash
+robutler files projects [--shared]
+robutler files project create <name> [--parent <folder id>]
+robutler files search <query>
+robutler files unshare <id> --with <@name|id>
+robutler files unshare <id> --public
+robutler files shares <id>
+robutler files trash <id>
+robutler files trash ls
+robutler files untrash <id>
+robutler files open <id>                             # put it on your workspace
+```
+
+Sharing is narrowed from the command line and widened only in Robutler. `unshare` removes a person or turns a link off. Making something public or reachable by link, or adding someone, is done by its owner from the Share dialog: `files share` answers `approve_in_robutler` and changes nothing, from a sign-in, an API key or an MCP client alike. For the same reason `files open` puts an item only on a private workspace that nobody else can open.
+
+`webagents files ...` is the same command, and `cas` is its older name, which still works. The Python CLI (`pip install webagents`) has `ls`, `cat`, `mounts`, `mount`, `unmount` and `update`; the other commands are in the TypeScript CLI (`npm install -g webagents`). With `--json`, each prints one JSON document. Everything runs as the account you signed in with (`robutler login`) and reaches only what that account can open. Reads are cached in `~/.cache/robutler/casfs` (or `$XDG_CACHE_HOME/robutler/casfs`).
 
 ## Git
 

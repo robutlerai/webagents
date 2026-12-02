@@ -48,7 +48,7 @@ from .help_format import CommanderCommand, commander_group
 #: The TypeScript CLI's command order (`program.command(...)` in index.ts), which
 #: `webagents -h` lists them in; `test_cli_parity.py` holds the two together.
 COMMAND_ORDER = (
-    "chat", "connect", "serve", "daemon", "mcp", "cron", "conversations", "acp", "login", "logout", "whoami", "budget", "cas", "lib", "link", "unlink",
+    "chat", "connect", "serve", "daemon", "mcp", "cron", "conversations", "acp", "login", "logout", "whoami", "budget", "files", "lib", "link", "unlink",
     "doctor", "models", "skills", "templates", "config", "init", "publish", "secrets", "sandbox",
 )
 
@@ -63,7 +63,7 @@ HELP_GROUPS = (
     ("Chat:", ("chat",)),
     ("Build:", ("init", "skills", "mcp", "cron", "doctor")),
     ("Run:", ("serve", "daemon", "acp")),
-    ("Robutler:", ("login", "logout", "whoami", "publish", "link", "unlink", "budget", "cas", "lib")),
+    ("Robutler:", ("login", "logout", "whoami", "publish", "link", "unlink", "budget", "files", "lib")),
     ("This machine:", ("conversations", "secrets", "models", "sandbox", "config", "help")),
 )
 
@@ -73,7 +73,7 @@ app = typer.Typer(
     no_args_is_help=False,
     add_completion=False,
     context_settings={"help_option_names": ["-h", "--help"]},
-    cls=commander_group(COMMAND_ORDER, default="chat", optional_values={"-r": "--resume", "--resume": "--resume"}, help_groups=HELP_GROUPS),
+    cls=commander_group(COMMAND_ORDER, default="chat", optional_values={"-r": "--resume", "--resume": "--resume"}, help_groups=HELP_GROUPS, aliases={"cas": "files"}),
 )
 app.add_typer(config.app, name="config", help="Settings: get, set, unset, validate, path")
 app.add_typer(secrets.app, name="secrets", help="Keys and secrets this CLI keeps on this machine")
@@ -526,15 +526,24 @@ def budget(ctx: typer.Context, token_id: str = typer.Argument(..., help="A payme
     print(result.totals)
 
 
-@app.command("cas", cls=CommanderCommand)
-def cas(
+@app.command("files", cls=CommanderCommand)
+def files(
     ctx: typer.Context,
-    command: str = typer.Argument(..., help="ls, cat, mounts, mount, unmount or update"),
-    args: Optional[List[str]] = typer.Argument(None, help="A <project>[:<path>] target, then a path and a source where the command takes them"),
+    command: str = typer.Argument(..., help="ls, stat, cat, get, put, rm, mv, cp, mkdir, log, diff, restore, mounts, mount, unmount, update, projects, project, search, share, unshare, shares, trash, untrash, open"),
+    args: Optional[List[str]] = typer.Argument(None, help="A <project>[:<path>] target or a file id, then what the command takes"),
+    output: Optional[str] = typer.Option(None, "-o", "--output", metavar="<file>", help="get, cat: write the bytes to this file"),
+    message: Optional[str] = typer.Option(None, "-m", "--message", metavar="<text>", help="put, rm, mv, cp, mkdir, restore: the commit message"),
+    count: Optional[str] = typer.Option(None, "-n", "--count", metavar="<n>", help="log: how many versions (default 20)"),
+    with_: Optional[str] = typer.Option(None, "--with", metavar="<who>", help="share, unshare: @name or an account id"),
+    role: Optional[str] = typer.Option(None, "--role", metavar="<role>", help="share: viewer or editor (default viewer)"),
+    public: bool = typer.Option(False, "--public", help="share: anyone with the link can view; unshare: turn the link off"),
+    listed: bool = typer.Option(False, "--listed", help="share --public: also public, not only by link"),
+    shared: bool = typer.Option(False, "--shared", help="projects: include projects shared with you"),
+    parent: Optional[str] = typer.Option(None, "--parent", metavar="<id>", help="project create: the folder to make it in"),
     pdk: Optional[str] = typer.Option(None, "--pdk", metavar="<pkg>", help="mount: a published PDK, as <pkg> or <pkg>@<version>"),
     root: Optional[str] = typer.Option(None, "--root", metavar="<sha>", help="mount, update: the root to pin"),
 ) -> None:
-    """Project files on Robutler: ls, cat, mounts, mount, unmount, update"""
+    """Your files on Robutler: ls, stat, get, put, rm, mv, cp, mkdir, log, diff, restore, share, trash, search, projects"""
     import asyncio
 
     from ..casfs import CasError, CasFs, DirChunkCache
@@ -551,17 +560,25 @@ def cas(
         if not json_out:
             print(line)
 
+    sink = open(output, "wb") if output and command == "cat" else None
+
     def write(data: bytes) -> None:
-        if not json_out:
+        if sink is not None:
+            sink.write(data)
+        elif not json_out:
             sys.stdout.buffer.write(data)
 
     try:
         result = asyncio.run(run_cas(fs, command, list(args or []), root, pdk, out, write))
     except CasError as e:
+        if sink is not None:
+            sink.close()
         if json_out:
             fail(e.code, str(e))
         print(str(e), file=sys.stderr)
         raise typer.Exit(1)
+    if sink is not None:
+        sink.close()
     if json_out:
         emit({"result": result})
 

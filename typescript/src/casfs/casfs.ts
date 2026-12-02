@@ -16,8 +16,9 @@
  * package store or the platform.
  */
 
-import { CasError, type MountEntry, type MountSource } from './core.js';
+import { CasError, isSha, type MountEntry, type MountSource } from './core.js';
 import { MemoryChunkCache, PlatformApi, PlatformBackend, type CasBackend, type ChunkCache, type MountResult, type PlatformApiOptions } from './backends.js';
+import type { ResumableSource } from './resumable.js';
 import { CasProject, type Heads, type ListEntry, type MountOpener } from './project.js';
 
 export type MountSourceInput = { kind: 'project'; id: string } | { kind: 'pdk'; pkg: string; version?: string; id?: string };
@@ -56,9 +57,9 @@ export class CasFs {
     if (!api) throw new CasError('Cas:SourceOffline', 'no platform configured');
     const backend = new PlatformBackend(api, projectId);
     const heads: Heads = {
-      swap: async (base, next) => {
+      swap: async (base, next, message) => {
         try {
-          await api.commit(projectId, base, next);
+          await api.commit(projectId, base, next, message);
           return { ok: true };
         } catch (e) {
           if (e instanceof CasError && e.code === 'Cas:HeadMoved') return { ok: false, current: (e.args.head as string | null) ?? null };
@@ -112,15 +113,44 @@ export class CasHandle {
   write(path: string, data: Uint8Array | string, opts?: { mediaType?: string; policy?: 'cas' | 'both' | 'local-served' | 'local-only' }) {
     return this.project.write(path, data, opts);
   }
+  /** Write a file read in slices (`{ size, slice(start, end) }`), never whole in memory. */
+  writeSource(path: string, src: ResumableSource, opts?: { mediaType?: string }) {
+    return this.project.writeSource(path, src, opts);
+  }
   mkdir(path: string) {
     return this.project.mkdir(path);
   }
   delete(path: string) {
     return this.project.delete(path);
   }
-  async commit(): Promise<string> {
-    const root = await this.project.commit();
+  move(from: string, to: string) {
+    return this.project.move(from, to);
+  }
+  copy(from: string, to: string) {
+    return this.project.copy(from, to);
+  }
+  async commit(message?: string | null): Promise<string> {
+    const root = await this.project.commit(message);
     this.head = root;
+    return root;
+  }
+
+  /** The project as it was at `root` (a version from `history`), read only. */
+  at(root: string): Promise<CasProject> {
+    if (!isSha(root)) throw new CasError('Cas:ManifestInvalid', 'a version is named by its root, a sha256');
+    return CasProject.open({ backend: this.backend, root, mounts: this.fs.opener(), cache: this.fs.opts.cache });
+  }
+
+  /**
+   * Make an earlier version current again: one new commit whose tree is that version's tree. History is kept: the
+   * versions in between stay listed, and this restore is one more. On the platform the server checks the old root is
+   * this project's own, as for any commit.
+   */
+  async restore(root: string, message?: string | null): Promise<string> {
+    if (!isSha(root)) throw new CasError('Cas:ManifestInvalid', 'a version is named by its root, a sha256');
+    const swap = await this.heads.swap(this.head, root, message ?? `Restore ${root.slice(0, 12)}`);
+    if (!swap.ok) throw new CasError('Cas:HeadMoved', 'the project changed while restoring; try again', { head: swap.current });
+    await this.reload();
     return root;
   }
   history(limit = 50) {

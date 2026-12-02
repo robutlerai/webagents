@@ -29,7 +29,7 @@ Options:
   robutler login | logout | whoami   Your sign-in on Robutler
   robutler app <command> ...         Your apps: create, link, push, status, release, hooks, secrets, logs, token
   robutler agent <command> ...       Sign a device in as an agent: login, logout, devices
-  robutler cas <command> ...         Project files: ls, cat, mounts, mount, unmount, update
+  robutler files <command> ...       Your files: ls, stat, get, put, rm, mv, cp, mkdir, log, diff, restore, share, trash, search, projects
   robutler lib add <pkg>@<version>   Add an npm package as a library apps can pin (--from widget.json for all)
 
 For the full command surface, use \`webagents\`.
@@ -50,7 +50,7 @@ export type RobutlerCommand =
   | { kind: 'package'; argv: string[] };
 
 /** The main CLI's commands `robutler` offers under their own names. */
-const PASSED_THROUGH: ReadonlySet<string> = new Set(['cas', 'lib', 'login', 'logout', 'whoami']);
+const PASSED_THROUGH: ReadonlySet<string> = new Set(['files', 'cas', 'lib', 'login', 'logout', 'whoami']);
 
 /** What `robutler <argv>` means. Refuses what it does not know, rather than ignoring it. */
 export function robutlerCommand(argv: string[]): RobutlerCommand {
@@ -60,7 +60,7 @@ export function robutlerCommand(argv: string[]): RobutlerCommand {
   if (argv[0] === 'agent') return { kind: 'agent', argv: argv.slice(1) };
   // `robutler package ...`: one set of verbs for apps and libraries, which runs the kind's own command.
   if (argv[0] === 'package') return { kind: 'package', argv: argv.slice(1) };
-  // `robutler cas ...` and the sign-in commands are the main CLI's, as they are.
+  // `robutler files ...` (and its older name `cas`) and the sign-in commands are the main CLI's, as they are.
   if (argv[0] !== undefined && PASSED_THROUGH.has(argv[0])) return { kind: 'run', argv };
   let agent = 'robutler';
   let model: string | undefined;

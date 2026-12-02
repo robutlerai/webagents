@@ -32,7 +32,7 @@ Options:
   robutler login | logout | whoami   Your sign-in on Robutler
   robutler app <command> ...         Your apps: create, link, push, status, release, hooks, secrets, logs, token
   robutler agent <command> ...       Sign a device in as an agent: login, logout, devices
-  robutler cas <command> ...         Project files: ls, cat, mounts, mount, unmount, update
+  robutler files <command> ...       Your files: ls, stat, get, put, rm, mv, cp, mkdir, log, diff, restore, share, trash, search, projects
   robutler lib add <pkg>@<version>   Add an npm package as a library apps can pin (--from widget.json for all)
 
 For the full command surface, use `webagents`.
@@ -43,7 +43,7 @@ For the full command surface, use `webagents`.
 RobutlerCommand = Union[Tuple[str], Tuple[str, str], Tuple[str, List[str]]]
 
 #: The main CLI's commands `robutler` offers under their own names.
-_PASSED_THROUGH = frozenset({"cas", "lib", "login", "logout", "whoami"})
+_PASSED_THROUGH = frozenset({"files", "cas", "lib", "login", "logout", "whoami"})
 
 #: What `robutler app` answers here. The app commands are the Node package's.
 APP_ELSEWHERE = "The app commands are in the Node package: run `npm install -g robutler`, then `robutler app --help`."
@@ -59,7 +59,7 @@ def robutler_command(argv: List[str]) -> RobutlerCommand:
     # `robutler agent ...` too: signing a device in as an agent (`cli/agent_command.py`).
     if argv[:1] == ["agent"]:
         return ("agent", list(argv[1:]))
-    # `robutler cas ...` and the sign-in commands are the main CLI's, as they are.
+    # `robutler files ...` (and its older name `cas`) and the sign-in commands are the main CLI's, as they are.
     if argv[:1] and argv[0] in _PASSED_THROUGH:
         return ("run", list(argv))
     values = {"agent": "robutler", "model": None, "prompt": None}

@@ -324,6 +324,8 @@ class CommanderGroup(TyperGroup):
     optional_values: Dict[str, str] = {}
     #: The help's sections, `(heading, command names)` in order (`format_help`).
     help_groups: Sequence[Tuple[str, Sequence[str]]] = ()
+    #: Other names a command answers to, alias to name (commander's `.alias()`): run, never listed.
+    aliases: Dict[str, str] = {}
 
     def list_commands(self, ctx: click.Context) -> List[str]:
         position = {name: i for i, name in enumerate(self.commands)}
@@ -334,7 +336,7 @@ class CommanderGroup(TyperGroup):
     def get_command(self, ctx: click.Context, cmd_name: str) -> Optional[click.Command]:
         if cmd_name == "help" and "help" not in self.commands:
             return _help_command(self)
-        return super().get_command(ctx, cmd_name)
+        return super().get_command(ctx, self.aliases.get(cmd_name, cmd_name))
 
     def get_help(self, ctx: click.Context) -> str:
         return format_help(self, ctx).rstrip("\n")
@@ -450,11 +452,13 @@ def commander_group(
     default: Optional[str] = None,
     optional_values: Optional[Dict[str, str]] = None,
     help_groups: Sequence[Tuple[str, Sequence[str]]] = (),
+    aliases: Optional[Dict[str, str]] = None,
 ) -> type:
     """A `CommanderGroup` class listing its commands in `order`; `default` is the
     command that takes the top level's options (commander's `isDefault`);
     `optional_values` names the options whose value may be left out;
-    `help_groups` are the help's sections."""
+    `help_groups` are the help's sections; `aliases` maps another name a command
+    answers to onto its name."""
     return type(
         "CommanderGroup",
         (CommanderGroup,),
@@ -463,5 +467,6 @@ def commander_group(
             "default_command": default,
             "optional_values": dict(optional_values or {}),
             "help_groups": tuple((heading, tuple(names)) for heading, names in help_groups),
+            "aliases": dict(aliases or {}),
         },
     )

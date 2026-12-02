@@ -238,3 +238,5 @@ async def test_cli_parsing():
     with pytest.raises(CasError):
         parse_target("nope")
     assert await code(run_cas(CasFs(None), "frobnicate", [], None, None, print, print)) == "Cas:PathInvalid"
+    # `files put` and the other commands only the TypeScript CLI has name it, rather than reading as a typo.
+    assert await code(run_cas(CasFs(None), "put", [], None, None, print, print)) == "Files:NotInPython"

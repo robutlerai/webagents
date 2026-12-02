@@ -103,6 +103,33 @@ describe('CasProject', () => {
     expect(new TextDecoder().decode(await q.read('a.txt'))).toBe('hello');
   });
 
+  it('writeSource reads in slices and lands the same entry as write, never asking for the whole file at once', async () => {
+    const big = new Uint8Array(3 * 256 * 1024 + 7).map((_, i) => (i * 7) & 255);
+    const a = await CasProject.open({ backend: new MemoryBackend(), heads: memHeads(), chunkSize: 256 * 1024 });
+    const streaming = new MemoryBackend();
+    // A backend that takes the bytes in slices, as the platform's resumable upload does.
+    streaming.putSource = async (src, sha) => {
+      const parts: Uint8Array[] = [];
+      for (let o = 0; o < src.size; o += 256 * 1024) parts.push(await src.slice(o, Math.min(src.size, o + 256 * 1024)));
+      await streaming.put(Uint8Array.from(Buffer.concat(parts)), sha);
+    };
+    const b = await CasProject.open({ backend: streaming, heads: memHeads(), chunkSize: 256 * 1024 });
+    const viaWrite = await a.write('big.bin', big);
+    let widest = 0;
+    const viaSource = await b.writeSource('big.bin', {
+      size: big.length,
+      slice: async (s, e) => {
+        widest = Math.max(widest, e - s);
+        return big.slice(s, e);
+      },
+    });
+    expect(viaSource).toEqual(viaWrite);
+    expect(widest).toBeLessThanOrEqual(256 * 1024);
+    const root = await b.commit();
+    const q = await CasProject.open({ backend: b.backend, root });
+    expect(await q.read('big.bin')).toEqual(big);
+  });
+
   it('a lying store is refused by name', async () => {
     const backend = new MemoryBackend();
     const p = await CasProject.open({ backend, heads: memHeads() });

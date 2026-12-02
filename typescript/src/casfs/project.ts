@@ -50,10 +50,12 @@ import {
   type Policy,
 } from './core.js';
 import type { CasBackend, ChunkCache } from './backends.js';
-import { fromHex, toHex } from './sha256.js';
+import type { ResumableSource } from './resumable.js';
+import { fromHex, Sha256, toHex } from './sha256.js';
 
 export interface Heads {
-  swap(base: string | null, next: string): Promise<{ ok: true } | { ok: false; current: string | null }>;
+  /** `message`, when given, is the commit's message (the platform keeps it in the history). */
+  swap(base: string | null, next: string, message?: string | null): Promise<{ ok: true } | { ok: false; current: string | null }>;
 }
 
 export interface MountOpener {
@@ -345,6 +347,49 @@ export class CasProject {
     return e;
   }
 
+  /**
+   * Write a file read in slices from `src` (a local file of any size): the whole-file and chunk hashes are computed
+   * one chunk at a time and the bytes go up through the backend's `putSource`, so the file is never whole in memory.
+   * Same entry and refusals as `write`.
+   */
+  async writeSource(path: string, src: ResumableSource, opts: { mediaType?: string } = {}): Promise<FileEntry> {
+    const segs = splitPath(path);
+    if (!segs.length) throw new CasError('Cas:PathInvalid', 'cannot write the root');
+    const chain = await this.dirChain(segs.slice(0, -1), true);
+    const dir = chain[chain.length - 1];
+    const old = dir.entries.get(segs[segs.length - 1]);
+    if (old?.type === 'mount') throw readOnly(segs.join('/'));
+    if (old && old.type !== 'file') throw new CasError('Cas:IsADirectory', `${path} is a folder`, { path });
+    const whole = new Sha256();
+    const hashes: string[] = [];
+    for (let o = 0; o < src.size; o += this.chunkSize) {
+      const part = await src.slice(o, Math.min(src.size, o + this.chunkSize));
+      whole.update(part);
+      hashes.push(sha256(part));
+    }
+    const sha = whole.digest();
+    const e: FileEntry = { type: 'file', size: src.size, sha256: sha, ...(opts.mediaType ? { mediaType: opts.mediaType } : {}) };
+    if (old?.id) e.id = old.id;
+    const policy = (old as FileEntry | undefined)?.policy;
+    if (policy) e.policy = policy;
+    if (src.size > this.chunkSize) {
+      if (hashes.length <= INLINE_CHUNK_HASHES) e.chunks = { size: this.chunkSize, hashes };
+      else {
+        const raw = concat(hashes.map(fromHex));
+        const idx = sha256(raw);
+        await this.backend.put(raw, idx);
+        e.chunks = { size: this.chunkSize, index: idx };
+      }
+    }
+    if (policy !== 'local-only' && policy !== 'local-served') {
+      if (this.backend.putSource) await this.backend.putSource(src, sha);
+      else await this.backend.put(await src.slice(0, src.size), sha);
+    }
+    dir.entries.set(segs[segs.length - 1], e);
+    for (const n of chain) n.dirty = true;
+    return e;
+  }
+
   async mkdir(path: string): Promise<void> {
     const chain = await this.dirChain(splitPath(path), true);
     for (const n of chain) n.dirty = true;
@@ -356,6 +401,65 @@ export class CasProject {
     if (!chain[chain.length - 1].entries.delete(segs[segs.length - 1])) throw new CasError('Cas:NotFound', `no such file or directory: ${path}`, { path });
     for (const n of chain) n.dirty = true;
     this.subs.delete(segs.join('/'));
+  }
+
+  /**
+   * Move a file, folder or mount to a new path in this project (staged until commit). The entry moves as it is, with its
+   * file id, so a file keeps its identity (and its live-edit room) across a rename. The target must not exist, and a
+   * folder never moves into itself. Nothing inside a mount moves.
+   */
+  async move(from: string, to: string): Promise<void> {
+    const a = splitPath(from);
+    const b = splitPath(to);
+    if (!a.length || !b.length) throw new CasError('Cas:PathInvalid', 'cannot move the root');
+    if (b.length > a.length && a.every((s, i) => b[i] === s)) throw new CasError('Cas:PathInvalid', `cannot move ${from} into itself`, { path: from });
+    const src = await this.dirChain(a.slice(0, -1));
+    const e = src[src.length - 1].entries.get(a[a.length - 1]);
+    if (!e) throw new CasError('Cas:NotFound', `no such file or directory: ${from}`, { path: from });
+    const dst = await this.dirChain(b.slice(0, -1), true);
+    if (dst[dst.length - 1].entries.has(b[b.length - 1])) throw new CasError('Cas:Exists', `${to} exists`, { path: to });
+    src[src.length - 1].entries.delete(a[a.length - 1]);
+    dst[dst.length - 1].entries.set(b[b.length - 1], e);
+    for (const n of [...src, ...dst]) n.dirty = true;
+    this.subs.delete(a.join('/'));
+  }
+
+  /**
+   * Copy a file, folder or mount to a new path in this project (staged until commit). The bytes are shared by hash, so
+   * nothing is uploaded again. A copy is a new file: file ids are dropped from every file it contains, so the copy and
+   * the original never share a live-edit room. The target must not exist.
+   */
+  async copy(from: string, to: string): Promise<void> {
+    const a = splitPath(from);
+    const b = splitPath(to);
+    if (!a.length || !b.length) throw new CasError('Cas:PathInvalid', 'cannot copy the root');
+    if (b.length > a.length && a.every((s, i) => b[i] === s)) throw new CasError('Cas:PathInvalid', `cannot copy ${from} into itself`, { path: from });
+    const src = await this.dirChain(a.slice(0, -1));
+    const e = src[src.length - 1].entries.get(a[a.length - 1]);
+    if (!e) throw new CasError('Cas:NotFound', `no such file or directory: ${from}`, { path: from });
+    const clone = await this.cloneLive(e);
+    const dst = await this.dirChain(b.slice(0, -1), true);
+    if (dst[dst.length - 1].entries.has(b[b.length - 1])) throw new CasError('Cas:Exists', `${to} exists`, { path: to });
+    dst[dst.length - 1].entries.set(b[b.length - 1], clone);
+    for (const n of dst) n.dirty = true;
+  }
+
+  private async cloneLive(e: Live): Promise<Live> {
+    if (e.type === 'file') {
+      const { id: _id, node: _n, ...rest } = e as FileEntry & { node?: Node };
+      void _id;
+      void _n;
+      return { ...rest } as Live;
+    }
+    if (e.type !== 'dir') {
+      const { node: _n, ...rest } = e;
+      void _n;
+      return { ...rest } as Live;
+    }
+    const node = e.node ?? (await this.nodeFor(e.sha256));
+    const entries = new Map<string, Live>();
+    for (const [name, child] of node.entries) entries.set(name, await this.cloneLive(child));
+    return { type: 'dir', sha256: '', ...(e.policy ? { policy: e.policy } : {}), node: { entries, dirty: true } } as Live;
   }
 
   /** Place a mount entry (from `ensurePdkMount` or the mount API) so it commits together with other changes. */
@@ -456,11 +560,11 @@ export class CasProject {
    * base: a path only one side changed takes that side; a path both sides
    * changed differently is `Cas:PathConflict` (nothing is renamed or dropped).
    */
-  async commit(): Promise<string> {
+  async commit(message?: string | null): Promise<string> {
     if (!this.o.heads) throw new CasError('Cas:Forbidden', 'this project was opened without a way to move its head');
     let mine = await this.writeTree();
     for (let attempt = 0; attempt < 5; attempt++) {
-      const r = await this.o.heads.swap(this.baseRoot, mine);
+      const r = await this.o.heads.swap(this.baseRoot, mine, message);
       if (r.ok) {
         this.baseRoot = mine;
         return mine;
