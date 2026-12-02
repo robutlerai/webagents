@@ -127,6 +127,21 @@ These apply to the first release of a version only; a version that is already ad
 
 `lib create` makes a library you own, under a name nobody holds yet (not another library's, an app listing's or a reserved word). `lib link` connects it to its GitHub repository: you finish it in the browser by installing the read-only Robutler App on the repository, which is how the repository is shown to be yours. `lib push` and `lib release` (the npm package's CLI) release a version tag of that repository. The platform reads the tag itself; the command never sends files. `push` shows the commit, the files, the peers (each must already be served) and the root, and writes nothing. `release` shows the same, then releases exactly that commit. A release moves forward only: a tag that is not newer than the ones the library was released from is refused. Only a person signed in with `robutler login` can run them, and only the library's owner or a platform admin; the platform's own libraries, such as `shared`, are its admins'. A tag pushed to the linked repository releases it the same way from CI. `lib transfer` hands the library on: its releases, and every app that pins them, are unchanged, and the new owner links their own repository before the next release. `robutler package` runs the same verbs for an app or a library by name; an app is transferred by the platform, not from here.
 
+### Published projects
+
+```bash
+robutler project create "Aid drone" --handle aid-drone   # a project you own, private, named @you/aid-drone
+robutler project push ./tree --project @me/aid-drone     # copy a folder in as the next version (--dry-run, -m <message>)
+robutler project release --project @me/aid-drone --note "first"   # the current version becomes release 1
+robutler project visibility public --project @me/aid-drone        # or unlisted (anyone with the link), or private
+robutler project handle aid-drone --project <id>                  # name an existing project
+robutler project show @someone/aid-drone                          # owner, handle, release; no sign-in needed
+```
+
+A published project is a project you created, released at least once, and readable by anyone (`public`) or by anyone who has its id or name (`unlisted`). Readers get its releases, which stay as they were while you keep pushing new versions, and its current version; `@owner/<handle>` always names the newest release, and an app can open a project by that name. `push` is the same upload as `robutler app push` without anything app-specific: every file of the folder except `.git`, `.robutler`, `node_modules` and `.DS_Store`, at most 5000 files and 256 MB, no symbolic links; files that are no longer in the folder are removed from the new version. `--project` takes an id, or `@me/<handle>` for one of your own projects (`ROBUTLER_PROJECT_ID` works too).
+
+`release`, `visibility` and `handle` are for the person who created the project, signed in with `robutler login`; an API key, an agent's key and an agent account are refused. `visibility public` and `visibility unlisted` print the project's name and how many files it holds, then ask; without a terminal they need `--yes`. A project inside a folder that other people can see or reach cannot be made public or unlisted: move it out first. `private` closes every public or unlisted link to the project; if a folder it sits in is itself public, the project can still be read through that folder, and `visibility` says so. A handle is unique among your own projects (`handle_taken` otherwise).
+
 See [Publish](./deploy.md), [Sign a device in](./agent-login.md) and [Project Files](../api/casfs.md).
 
 ## Setup and Checks

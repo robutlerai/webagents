@@ -1,0 +1,422 @@
+/**
+ * `robutler project`: publish one of your own projects so that anyone (or anyone with the link) can read a fixed
+ * version of it by a stable name.
+ *
+ *   project create <name> [--handle <slug>]            a new project you own; prints its id
+ *   project push [<dir>] --project <id|@me/slug> [--dry-run] [-m <message>]
+ *                                                      copy a folder into the project as its next version
+ *   project release --project <id|@me/slug> [--note <text>]
+ *                                                      the current version becomes the next release
+ *   project visibility <public|unlisted|private> --project <id|@me/slug> [--yes]
+ *   project handle <slug> --project <id|@me/slug>      name it @you/<slug>
+ *   project show <id|@owner/slug>                      id, owner, handle, visibility, release
+ *
+ * WHAT A PUBLISHED PROJECT IS. A project you created, released at least once, and readable by anyone (public) or by
+ * anyone with its id or name (unlisted). Readers get its RELEASES, which stay put while you keep pushing new versions;
+ * `@owner/slug` always names the newest release. An app can open it by that name.
+ *
+ * WHAT THESE COMMANDS WILL NOT DO, by design:
+ *  - PUBLISHING IS A PERSON'S ACT. `release`, `visibility` and `handle` refuse an API key, an agent's key and an account
+ *    that is not a person's before any request that changes something (`assertPerson`), and the portal applies the same
+ *    rule itself: only the person who created the project publishes it.
+ *  - MAKING SOMETHING PUBLIC IS NEVER SILENT. `visibility public` and `visibility unlisted` print the project's name and
+ *    how many files it holds, then ask. Without a terminal to ask at, they need `--yes`, so a script cannot publish a
+ *    project by accident.
+ *  - A PUSH IS FILES ONLY. The same upload as `robutler app push`, without anything app-specific: no manifest, no
+ *    libraries, no draft name. Symbolic links are refused; at most 5000 files and 256 MB per push.
+ *
+ * `runProject` takes everything it touches as `ProjectDeps`, so the tests drive every command against a local server
+ * with no network, no keystore and no terminal.
+ */
+
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+
+import { AppApi, AppCliError, assertPerson, clean, cleanWithout } from './app-api';
+
+/** What these commands need of a project's files. The SDK's project handle is one. */
+export interface ProjectHandle {
+  head: string | null;
+  list(path?: string): Promise<Array<{ name: string; type: string; size?: number; sha256?: string }>>;
+  write(path: string, data: Uint8Array): Promise<unknown>;
+  delete(path: string): Promise<void>;
+  commit(message?: string | null): Promise<string>;
+}
+
+export const PROJECT_USAGE = `robutler project - publish your own projects
+
+Usage:
+  robutler project <command> [args] [options]
+
+Commands:
+  create <name>                 Make a new project you own and print its id
+  push [dir]                    Copy a folder into the project as its next version
+  release                       Make the project's current version its next release
+  visibility <level>            public, unlisted (anyone with the link) or private
+  handle <slug>                 Name the project @you/<slug>
+  show <id|@owner/slug>         Show a project's owner, handle, visibility and release
+
+Options:
+      --project <id|@me/slug>   The project to act on (or ROBUTLER_PROJECT_ID)
+      --handle <slug>           create: also name it @you/<slug>
+      --dry-run                 push: say what would change and send nothing
+  -m, --message <text>          push: the version's message
+      --note <text>             release: the release's note
+      --yes                     visibility: do not ask (needed without a terminal for public and unlisted)
+`;
+
+export interface ProjectOptions {
+  project?: string;
+  handle?: string;
+  dryRun?: boolean;
+  message?: string;
+  note?: string;
+  yes?: boolean;
+}
+
+export interface ProjectDeps {
+  cwd: string;
+  env: Record<string, string | undefined>;
+  baseUrl: string;
+  token: string | null;
+  out(line: string): void;
+  err(line: string): void;
+  fetch?: typeof fetch;
+  /** The project's files, as a project handle (the SDK's `CasFs.platform(...).open(id)`). */
+  openDraft(projectId: string): Promise<ProjectHandle>;
+  /** True when a person is at a terminal to answer a question. */
+  isTTY: boolean;
+  /** Ask a yes/no question at the terminal. */
+  confirm?(question: string): Promise<boolean>;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const OWNER = /^@?[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const NAME = /^[^\u0000-\u001f/\\]{1,120}$/;
+const VISIBILITIES = ['public', 'unlisted', 'private'] as const;
+const PUSH_SKIP = new Set(['.git', '.robutler', 'node_modules', '.DS_Store']);
+const PUSH_MAX_FILES = 5000;
+const PUSH_MAX_BYTES = 256 * 1024 * 1024;
+const OWN_PAGES = 10;
+
+interface Ctx {
+  deps: ProjectDeps;
+  api: AppApi;
+  opts: ProjectOptions;
+  json: boolean;
+  say(line: string): void;
+}
+
+const usage = (message: string) => new AppCliError('usage', message, 'Run `robutler project --help`.', 2);
+const record = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+const text = (v: unknown, max = 200): string => (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' ? clean(v, max) : '');
+
+/** Run `robutler project <command> <args...>`. Returns the process exit code. */
+export async function runProject(input: { command?: string; args?: string[]; options?: ProjectOptions; json?: boolean }, deps: ProjectDeps): Promise<number> {
+  const json = input.json === true;
+  try {
+    if (!input.command || input.command === 'help') {
+      deps.out(PROJECT_USAGE);
+      return input.command ? 0 : 2;
+    }
+    const ctx: Ctx = {
+      deps,
+      api: new AppApi({ baseUrl: deps.baseUrl, token: deps.token, fetch: deps.fetch }),
+      opts: input.options ?? {},
+      json,
+      say: (line) => {
+        if (!json) deps.out(line);
+      },
+    };
+    const data = await dispatch(ctx, input.command, input.args ?? []);
+    if (json) deps.out(JSON.stringify({ ok: true, data }, null, 2));
+    return 0;
+  } catch (error) {
+    const e =
+      error instanceof AppCliError
+        ? error
+        : new AppCliError(clean((error as { code?: unknown })?.code, 80) || 'failed', cleanWithout((error as Error)?.message, deps.token ? [deps.token] : []) || 'The command failed.');
+    if (json) deps.out(JSON.stringify({ ok: false, error: { code: e.code, message: e.message, ...(e.fix ? { fix: e.fix } : {}) } }, null, 2));
+    else {
+      deps.err(e.message);
+      if (e.fix) deps.err(e.fix);
+    }
+    return e.exitCode;
+  }
+}
+
+async function dispatch(ctx: Ctx, command: string, args: string[]): Promise<unknown> {
+  switch (command) {
+    case 'create':
+      return create(ctx, args);
+    case 'push':
+      return push(ctx, args);
+    case 'release':
+      return release(ctx, args);
+    case 'visibility':
+      return visibility(ctx, args);
+    case 'handle':
+      return handle(ctx, args);
+    case 'show':
+      return show(ctx, args);
+    default:
+      throw usage(`Unknown command: project ${clean(command, 60)}`);
+  }
+}
+
+function requireSignIn(ctx: Ctx): void {
+  if (!ctx.api.token) throw new AppCliError('not_signed_in', `You are not signed in to ${ctx.api.portalHost}.`, 'Run `robutler login`.');
+}
+
+// ---------------------------------------------------------------------------
+// Which project
+// ---------------------------------------------------------------------------
+
+interface OwnRow {
+  id: string;
+  name: string;
+  handle: string | null;
+}
+
+/** One of your own projects' rows (name and handle), by id. */
+async function ownRow(ctx: Ctx, id: string): Promise<OwnRow> {
+  const { body } = await ctx.api.request('GET', `/api/content?id=${id}&projects=1&owner=me&limit=1`);
+  const row = record((Array.isArray(body.items) ? body.items : [])[0]);
+  if (!row.id) throw new AppCliError('not_found', `No project ${id} of yours on ${ctx.api.portalHost}.`, 'Check the id with `robutler files projects`.');
+  const meta = record(row.metadata);
+  return { id, name: text(row.displayName, 120) || id, handle: typeof meta.projectSlug === 'string' && SLUG.test(meta.projectSlug) ? meta.projectSlug : null };
+}
+
+/**
+ * `--project` (or ROBUTLER_PROJECT_ID) as one of YOUR projects: an id, or `@me/<slug>` / `@<your name>/<slug>`, found
+ * among your own projects (the newest few hundred) by the handle stored on each.
+ */
+async function ownProject(ctx: Ctx): Promise<OwnRow> {
+  const raw = (ctx.opts.project ?? ctx.deps.env.ROBUTLER_PROJECT_ID ?? '').trim();
+  if (!raw) throw usage('Name the project: --project <id> or --project @me/<handle>.');
+  requireSignIn(ctx);
+  if (UUID.test(raw)) return ownRow(ctx, raw.toLowerCase());
+  const m = /^@([^/]+)\/([^/]+)$/.exec(raw);
+  if (!m || !OWNER.test(m[1]) || !SLUG.test(m[2])) throw usage('A project is an id, or @me/<handle>.');
+  const slug = m[2];
+  let me: string | null = null;
+  if (m[1].toLowerCase() !== 'me') {
+    const body = (await ctx.api.request('GET', '/api/users/me')).body;
+    const who = record(body.user ?? body);
+    me = text(who.username, 80).toLowerCase();
+    if (m[1].replace(/^@/, '').toLowerCase() !== me) throw usage(`@${clean(m[1], 64)}/${slug} is not one of your projects; use @me/<handle> or an id.`);
+  }
+  const hits: Array<{ row: OwnRow; createdAt: string }> = [];
+  for (let page = 1; page <= OWN_PAGES; page++) {
+    const { body } = await ctx.api.request('GET', `/api/content?projects=1&owner=me&limit=100&sort=newest&page=${page}`);
+    const items = Array.isArray(body.items) ? body.items : [];
+    for (const it of items) {
+      const r = record(it);
+      const meta = record(r.metadata);
+      if (meta.projectSlug === slug && typeof r.id === 'string' && UUID.test(r.id)) hits.push({ row: { id: r.id.toLowerCase(), name: text(r.displayName, 120) || r.id, handle: slug }, createdAt: text(r.createdAt, 40) });
+    }
+    if (items.length < 100) break;
+  }
+  if (!hits.length) throw new AppCliError('not_found', `None of your projects is named ${slug}.`, 'Set it with `robutler project handle <slug> --project <id>`.');
+  // Two projects with one handle: the oldest is the one @you/<slug> names.
+  hits.sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
+  return hits[0].row;
+}
+
+// ---------------------------------------------------------------------------
+// create
+// ---------------------------------------------------------------------------
+
+async function create(ctx: Ctx, args: string[]): Promise<unknown> {
+  const name = (args[0] ?? '').trim();
+  if (args.length !== 1 || !NAME.test(name)) throw usage('Usage: robutler project create <name> [--handle <slug>]');
+  const slug = ctx.opts.handle;
+  if (slug !== undefined && !SLUG.test(slug)) throw usage('A handle is 1 to 64 lower case letters, digits and "-", starting with a letter or digit.');
+  requireSignIn(ctx);
+  const folder = record((await ctx.api.request('POST', '/api/content/folder', { body: { displayName: name } })).body);
+  const id = text(folder.id, 64).toLowerCase();
+  if (!UUID.test(id)) throw new AppCliError('bad_answer', `${ctx.api.portalHost} answered without a folder id.`);
+  await ctx.api.request('POST', `/api/casfs/projects/${id}`);
+  ctx.say(`Made project ${clean(name, 120)}: ${id}. It is private.`);
+  let handleSet: string | null = null;
+  if (slug) {
+    await assertPerson(ctx.api, 'name a project');
+    const h = record((await ctx.api.request('PUT', `/api/casfs/projects/${id}/handle`, { body: { slug } })).body);
+    handleSet = `@${text(h.owner, 80)}/${slug}`;
+    ctx.say(`Named it ${handleSet}.`);
+  }
+  ctx.say(`Next: \`robutler project push <dir> --project ${id}\`.`);
+  return { id, name, ...(handleSet ? { handle: handleSet } : {}) };
+}
+
+// ---------------------------------------------------------------------------
+// push
+// ---------------------------------------------------------------------------
+
+/** Every file under `dir`, as forward-slash paths. A symbolic link is refused by name. */
+export function walkProjectFolder(dir: string): Map<string, string> {
+  const files = new Map<string, string>();
+  const visit = (abs: string, rel: string): void => {
+    for (const entry of fs.readdirSync(abs, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      if (PUSH_SKIP.has(entry.name)) continue;
+      const childAbs = path.join(abs, entry.name);
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isSymbolicLink()) throw new AppCliError('symlink', `${childRel} is a symbolic link. A project's files are plain files.`);
+      if (entry.isDirectory()) visit(childAbs, childRel);
+      else if (entry.isFile()) {
+        files.set(childRel, childAbs);
+        if (files.size > PUSH_MAX_FILES) throw new AppCliError('too_many_files', `More than ${PUSH_MAX_FILES} files in one push.`);
+      }
+    }
+  };
+  visit(dir, '');
+  return files;
+}
+
+async function walkRemote(draft: ProjectHandle, at = '', found = new Map<string, { size?: number; sha256?: string }>()): Promise<Map<string, { size?: number; sha256?: string }>> {
+  for (const entry of await draft.list(at)) {
+    const rel = at ? `${at}/${entry.name}` : entry.name;
+    if (entry.type === 'dir') await walkRemote(draft, rel, found);
+    // A mount is another project's files, placed here; a push neither rewrites nor removes it.
+    else if (entry.type === 'file') found.set(rel, { size: entry.size, sha256: entry.sha256 });
+  }
+  return found;
+}
+
+async function push(ctx: Ctx, args: string[]): Promise<unknown> {
+  if (args.length > 1) throw usage('Usage: robutler project push [dir] --project <id|@me/slug>');
+  const dir = path.resolve(ctx.deps.cwd, args[0] ?? '.');
+  if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new AppCliError('no_folder', `${dir} is not a folder.`);
+  const project = await ownProject(ctx);
+  const local = walkProjectFolder(dir);
+  let total = 0;
+  for (const abs of local.values()) total += fs.statSync(abs).size;
+  if (total > PUSH_MAX_BYTES) throw new AppCliError('too_large', `The folder holds ${Math.round(total / 1048576)} MB; a push takes at most ${PUSH_MAX_BYTES / 1048576} MB.`);
+  const dryRun = ctx.opts.dryRun === true;
+  const draft = await ctx.deps.openDraft(project.id);
+  const remote = await walkRemote(draft);
+  const removed = [...remote.keys()].filter((rel) => !local.has(rel));
+  const written: string[] = [];
+  let unchanged = 0;
+  for (const [rel, abs] of local) {
+    const bytes = fs.readFileSync(abs);
+    const there = remote.get(rel);
+    if (there && there.size === bytes.length && there.sha256 === createHash('sha256').update(bytes).digest('hex')) {
+      unchanged += 1;
+      continue;
+    }
+    written.push(rel);
+    if (!dryRun) await draft.write(rel, new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+  }
+  if (!dryRun) for (const rel of removed) await draft.delete(rel);
+  const changed = written.length + removed.length > 0;
+  const message = typeof ctx.opts.message === 'string' && ctx.opts.message.trim() ? ctx.opts.message.trim().slice(0, 2000) : null;
+  const head = dryRun || !changed ? draft.head : await draft.commit(message);
+  if (dryRun) {
+    for (const rel of written) ctx.say(`  write   ${clean(rel, 300)}`);
+    for (const rel of removed) ctx.say(`  remove  ${clean(rel, 300)}`);
+    ctx.say(`Would write ${written.length} and remove ${removed.length} (${unchanged} unchanged) in ${clean(project.name, 120)}. Nothing was sent.`);
+  } else if (!changed) {
+    ctx.say(`${clean(project.name, 120)} already holds these ${unchanged} files. Nothing was sent.`);
+  } else {
+    ctx.say(`Pushed to ${clean(project.name, 120)}: ${written.length} written, ${removed.length} removed, ${unchanged} unchanged.`);
+    ctx.say(`Version: ${text(head, 64)}. Nothing is released; \`robutler project release\` does that.`);
+  }
+  return { project: project.id, dryRun, written, removed, unchanged, head: text(head, 64) || null };
+}
+
+// ---------------------------------------------------------------------------
+// release, visibility, handle
+// ---------------------------------------------------------------------------
+
+async function release(ctx: Ctx, args: string[]): Promise<unknown> {
+  if (args.length) throw usage('Usage: robutler project release --project <id|@me/slug> [--note <text>]');
+  const project = await ownProject(ctx);
+  await assertPerson(ctx.api, 'release a project');
+  const head = text(record((await ctx.api.request('GET', `/api/casfs/projects/${project.id}`)).body).head, 64);
+  if (!head) throw new AppCliError('empty_project', `${clean(project.name, 120)} has no files yet.`, `Push some first: robutler project push <dir> --project ${project.id}`);
+  const note = typeof ctx.opts.note === 'string' && ctx.opts.note.trim() ? ctx.opts.note.trim().slice(0, 200) : undefined;
+  const r = record((await ctx.api.request('POST', `/api/casfs/projects/${project.id}/release`, { body: { expectHead: head, ...(note ? { note } : {}) } })).body);
+  if (r.changed === false) ctx.say(`${clean(project.name, 120)} is already released at this version (${text(r.tag, 40)}).`);
+  else ctx.say(`Released ${clean(project.name, 120)} as ${text(r.tag, 40)} (${text(r.root, 64)}).`);
+  ctx.say(project.handle ? `Readers open it as the newest release of its handle once it is public or unlisted.` : 'Name it with `robutler project handle <slug>` to give readers a stable name.');
+  return { project: project.id, root: text(r.root, 64), releaseCommit: text(r.releaseCommit, 64), number: Number(r.number) || null, tag: text(r.tag, 40), changed: r.changed !== false };
+}
+
+async function countFiles(ctx: Ctx, id: string): Promise<number> {
+  return (await walkRemote(await ctx.deps.openDraft(id))).size;
+}
+
+async function visibility(ctx: Ctx, args: string[]): Promise<unknown> {
+  const level = args[0];
+  if (args.length !== 1 || !(VISIBILITIES as readonly string[]).includes(level)) throw usage('Usage: robutler project visibility <public|unlisted|private> --project <id|@me/slug> [--yes]');
+  const project = await ownProject(ctx);
+  await assertPerson(ctx.api, "change who can read a project");
+  if (level !== 'private') {
+    const files = await countFiles(ctx, project.id);
+    const who = level === 'public' ? 'anyone' : 'anyone with its id or name';
+    // Printed even under --json (on stderr), so a person always sees what they open.
+    ctx.deps.err(`${clean(project.name, 120)} (${project.id}, ${files} file${files === 1 ? '' : 's'}) becomes readable by ${who}: its releases, and its current version.`);
+    if (ctx.opts.yes !== true) {
+      if (!ctx.deps.isTTY || !ctx.deps.confirm) {
+        throw new AppCliError('confirm_required', `Making a project ${level} needs a yes.`, `Run it at a terminal, or add --yes: robutler project visibility ${level} --project ${project.id} --yes`);
+      }
+      if (!(await ctx.deps.confirm(`Make it ${level}?`))) throw new AppCliError('cancelled', 'Nothing was changed.');
+    }
+  }
+  const r = record((await ctx.api.request('PUT', `/api/casfs/projects/${project.id}/visibility`, { body: { visibility: level } })).body);
+  ctx.say(`${clean(project.name, 120)} is now ${level}.`);
+  if (level === 'private' && r.anonymousReadable === true) ctx.say('A folder it sits in is public or unlisted, so it can still be read through that folder.');
+  return { project: project.id, visibility: level, anonymousReadable: r.anonymousReadable === true };
+}
+
+async function handle(ctx: Ctx, args: string[]): Promise<unknown> {
+  const slug = args[0];
+  if (args.length !== 1 || !SLUG.test(slug)) throw usage('Usage: robutler project handle <slug> --project <id>; a handle is 1 to 64 lower case letters, digits and "-".');
+  const project = await ownProject(ctx);
+  await assertPerson(ctx.api, 'name a project');
+  const r = record((await ctx.api.request('PUT', `/api/casfs/projects/${project.id}/handle`, { body: { slug } })).body);
+  const name = `@${text(r.owner, 80)}/${slug}`;
+  ctx.say(r.changed === false ? `${clean(project.name, 120)} is already ${name}.` : `${clean(project.name, 120)} is now ${name}.`);
+  return { project: project.id, handle: name, changed: r.changed !== false };
+}
+
+// ---------------------------------------------------------------------------
+// show
+// ---------------------------------------------------------------------------
+
+async function show(ctx: Ctx, args: string[]): Promise<unknown> {
+  const ref = (args[0] ?? '').trim();
+  if (args.length !== 1 || !ref) throw usage('Usage: robutler project show <id|@owner/slug>');
+  let id: string;
+  if (UUID.test(ref)) id = ref.toLowerCase();
+  else {
+    const m = /^@?([^/]+)\/([^/]+)$/.exec(ref);
+    if (!m || !OWNER.test(m[1]) || !SLUG.test(m[2])) throw usage('A project is an id, or @owner/<handle>.');
+    if (m[1].toLowerCase() === 'me') id = (await ownProject({ ...ctx, opts: { ...ctx.opts, project: ref } })).id;
+    else {
+      const { status, body } = await ctx.api.request('GET', `/api/casfs/published/${encodeURIComponent(m[1])}/${m[2]}`, { accept: [404] });
+      if (status === 404) throw new AppCliError('not_found', `Nothing is published as @${clean(m[1], 64)}/${m[2]}.`, 'A handle names a project only once it is released and public or unlisted.');
+      id = text(body.projectId, 64).toLowerCase();
+      if (!UUID.test(id)) throw new AppCliError('bad_answer', `${ctx.api.portalHost} answered without a project id.`);
+    }
+  }
+  const s = record((await ctx.api.request('GET', `/api/casfs/projects/${id}/release`)).body);
+  const rel = record(s.release);
+  ctx.say(`project      ${id}`);
+  if (text(s.owner)) ctx.say(`owner        @${text(s.owner, 80)}`);
+  if (text(s.handle)) ctx.say(`handle       @${text(s.owner, 80)}/${text(s.handle, 64)}`);
+  if (text(s.visibility)) ctx.say(`visibility   ${text(s.visibility, 20)}${s.anonymousReadable === true && s.visibility === 'private' ? ' (readable through a folder it sits in)' : ''}`);
+  ctx.say(`published    ${s.published === true ? 'yes' : 'no'}`);
+  ctx.say(rel.root ? `release      ${text(rel.number, 10)} (${text(rel.root, 64)})` : 'release      none');
+  return {
+    projectId: id,
+    published: s.published === true,
+    ...(text(s.owner) ? { owner: text(s.owner, 80) } : {}),
+    ...(text(s.handle) ? { handle: text(s.handle, 64) } : {}),
+    ...(text(s.visibility) ? { visibility: text(s.visibility, 20) } : {}),
+    release: rel.root ? { root: text(rel.root, 64), commit: text(rel.commit, 64), number: Number(rel.number) || null } : null,
+  };
+}

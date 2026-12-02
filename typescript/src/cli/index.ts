@@ -904,6 +904,51 @@ program
     }
   });
 
+/**
+ * `robutler project`: publish one of your own projects (src/cli/project-command.ts): create, push, release, visibility,
+ * handle, show. One command with its words, like `files`; the Python CLI declares the same words and answers them by
+ * name (python/tests/fixtures/cli/help_groups.json lists `project` in the Robutler section).
+ */
+program
+  .command('project')
+  .description('Publish your own projects: create, push, release, visibility, handle, show')
+  .argument('<command>', 'create, push, release, visibility, handle, show')
+  .argument('[args...]', 'What the command takes: a name, a folder, a level, a handle, or <id|@owner/slug>')
+  .option('--project <ref>', 'push, release, visibility, handle: the project, as an id or @me/<handle>')
+  .option('--handle <slug>', 'create: also name it @you/<slug>')
+  .option('--dry-run', 'push: say what would change and send nothing')
+  .option('-m, --message <text>', "push: the version's message")
+  .option('--note <text>', "release: the release's note")
+  .option('--yes', 'visibility: do not ask (needed without a terminal for public and unlisted)')
+  .action(async (sub: string, args: string[], options: import('./project-command.js').ProjectOptions) => {
+    const [{ runProject }, { getToken }, { jsonEnabled }, { promptLine }] = await Promise.all([
+      import('./project-command.js'),
+      import('./credentials.js'),
+      import('./output.js'),
+      import('./prompt.js'),
+    ]);
+    const [baseUrl] = resolvePlatformUrl();
+    const token = await getToken().catch(() => null);
+    const code = await runProject(
+      { command: sub, args: args ?? [], options, json: jsonEnabled(program) },
+      {
+        cwd: process.cwd(),
+        env: process.env,
+        baseUrl,
+        token,
+        out: (line) => process.stdout.write(`${line}\n`),
+        err: (line) => process.stderr.write(`${line}\n`),
+        isTTY: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+        confirm: async (question) => /^y(es)?$/i.test(((await promptLine(`${question} [y/N] `)) ?? '').trim()),
+        openDraft: async (projectId) => {
+          const [{ CasFs }, { DirChunkCache }] = await Promise.all([import('../casfs/index.js'), import('../casfs/local.js')]);
+          return CasFs.platform({ baseUrl, token, cache: new DirChunkCache() }).open(projectId);
+        },
+      },
+    );
+    if (code !== 0) process.exit(code);
+  });
+
 const libCmd = program.command('lib').description('Libraries apps can pin: add third-party libraries; create, link, release and transfer a library');
 libCmd
   .command('add')
@@ -1708,7 +1753,7 @@ const HELP_GROUPS: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['Chat:', ['chat']],
   ['Build:', ['init', 'skills', 'mcp', 'cron', 'doctor']],
   ['Run:', ['serve', 'daemon', 'acp']],
-  ['Robutler:', ['login', 'logout', 'whoami', 'publish', 'link', 'unlink', 'budget', 'files', 'lib']],
+  ['Robutler:', ['login', 'logout', 'whoami', 'publish', 'link', 'unlink', 'budget', 'files', 'project', 'lib']],
   ['This machine:', ['conversations', 'secrets', 'models', 'sandbox', 'config', 'help']],
 ];
 {

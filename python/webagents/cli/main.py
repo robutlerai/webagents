@@ -48,7 +48,7 @@ from .help_format import CommanderCommand, commander_group
 #: The TypeScript CLI's command order (`program.command(...)` in index.ts), which
 #: `webagents -h` lists them in; `test_cli_parity.py` holds the two together.
 COMMAND_ORDER = (
-    "chat", "connect", "serve", "daemon", "mcp", "cron", "conversations", "acp", "login", "logout", "whoami", "budget", "files", "lib", "link", "unlink",
+    "chat", "connect", "serve", "daemon", "mcp", "cron", "conversations", "acp", "login", "logout", "whoami", "budget", "files", "project", "lib", "link", "unlink",
     "doctor", "models", "skills", "templates", "config", "init", "publish", "secrets", "sandbox",
 )
 
@@ -63,7 +63,7 @@ HELP_GROUPS = (
     ("Chat:", ("chat",)),
     ("Build:", ("init", "skills", "mcp", "cron", "doctor")),
     ("Run:", ("serve", "daemon", "acp")),
-    ("Robutler:", ("login", "logout", "whoami", "publish", "link", "unlink", "budget", "files", "lib")),
+    ("Robutler:", ("login", "logout", "whoami", "publish", "link", "unlink", "budget", "files", "project", "lib")),
     ("This machine:", ("conversations", "secrets", "models", "sandbox", "config", "help")),
 )
 
@@ -581,6 +581,32 @@ def files(
         sink.close()
     if json_out:
         emit({"result": result})
+
+
+# `project` (2026-12-01): publishing your own projects (create, push, release, visibility, handle, show) lives in the
+# TypeScript CLI (npm package webagents). Declared here with its exact words, so the two CLIs still take the same commands
+# (tests/cli/test_cli_parity.py), and answered by name, like `lib create|link|transfer|push|release`: a refusal that says
+# where the command is, never a silent no-op.
+@app.command("project", cls=CommanderCommand)
+def project(
+    ctx: typer.Context,
+    command: str = typer.Argument(..., help="create, push, release, visibility, handle, show"),
+    args: Optional[List[str]] = typer.Argument(None, help="What the command takes: a name, a folder, a level, a handle, or <id|@owner/slug>"),
+    project_ref: Optional[str] = typer.Option(None, "--project", metavar="<ref>", help="push, release, visibility, handle: the project, as an id or @me/<handle>"),
+    handle: Optional[str] = typer.Option(None, "--handle", metavar="<slug>", help="create: also name it @you/<slug>"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="push: say what would change and send nothing"),
+    message: Optional[str] = typer.Option(None, "-m", "--message", metavar="<text>", help="push: the version's message"),
+    note: Optional[str] = typer.Option(None, "--note", metavar="<text>", help="release: the release's note"),
+    yes: bool = typer.Option(False, "--yes", help="visibility: do not ask (needed without a terminal for public and unlisted)"),
+) -> None:
+    """Publish your own projects: create, push, release, visibility, handle, show"""
+    from .output import fail
+
+    message_text = f"`project {command}` is in the TypeScript CLI (npm package webagents)"
+    if _json_enabled(ctx):
+        fail("Project:NotInPython", message_text)
+    print(message_text, file=sys.stderr)
+    raise typer.Exit(1)
 
 
 lib_app = typer.Typer(help="Libraries apps can pin: add third-party libraries; create, link, release and transfer a library", no_args_is_help=True, cls=commander_group())
