@@ -906,13 +906,13 @@ program
 
 /**
  * `robutler project`: publish one of your own projects (src/cli/project-command.ts): create, push, release, visibility,
- * handle, show. One command with its words, like `files`; the Python CLI declares the same words and answers them by
+ * handle, show, and remix someone's published project into a new one of yours (fork). One command with its words, like `files`; the Python CLI declares the same words and answers them by
  * name (python/tests/fixtures/cli/help_groups.json lists `project` in the Robutler section).
  */
 program
   .command('project')
-  .description('Publish your own projects: create, push, release, visibility, handle, show')
-  .argument('<command>', 'create, push, release, visibility, handle, show')
+  .description('Publish your own projects: create, push, release, visibility, handle, show, fork')
+  .argument('<command>', 'create, push, release, visibility, handle, show, fork')
   .argument('[args...]', 'What the command takes: a name, a folder, a level, a handle, or <id|@owner/slug>')
   .option('--project <ref>', 'push, release, visibility, handle: the project, as an id or @me/<handle>')
   .option('--handle <slug>', 'create: also name it @you/<slug>')
@@ -920,6 +920,7 @@ program
   .option('-m, --message <text>', "push: the version's message")
   .option('--note <text>', "release: the release's note")
   .option('--yes', 'visibility: do not ask (needed without a terminal for public and unlisted)')
+  .option('--name <name>', 'fork: the name of your new project')
   .action(async (sub: string, args: string[], options: import('./project-command.js').ProjectOptions) => {
     const [{ runProject }, { getToken }, { jsonEnabled }, { promptLine }] = await Promise.all([
       import('./project-command.js'),

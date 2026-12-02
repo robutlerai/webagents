@@ -5,7 +5,9 @@
  * The rules each have a test: publishing (release, visibility, handle) is a person's act and an API key or an agent's
  * key is refused before any request that changes something; public and unlisted print the name and the file count and
  * need a yes (`--yes` without a terminal); a push sends only what changed and refuses a symbolic link; `@me/<handle>`
- * finds your own project; `show @owner/slug` reads the public resolver.
+ * finds your own project with ONE question (the owner lookup, not a paged listing); `show @owner/slug` reads the public
+ * resolver; `fork` resolves, makes a new project and forks the release into it, and is a person's act too; `release`
+ * prints the portal's warnings (the cover).
  */
 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -173,17 +175,19 @@ describe('project push', () => {
     expect(draft.messages).toEqual(['first']);
     expect(r.all).toContain('1 written, 1 removed, 1 unchanged');
   });
-  it('a dry run sends nothing; @me/<handle> finds your project', async () => {
-    routes = { 'GET /api/content': ownRow('demo') };
+  it('a dry run sends nothing; @me/<handle> finds your project with one owner lookup, never a paged listing', async () => {
+    routes = { 'GET /api/content': ownRow('demo'), 'GET /api/casfs/projects/by-handle/demo': () => ({ status: 200, body: { ok: true, projectId: P, handle: 'demo', owner: 'ada' } }) };
     const draft = fakeDraft({});
     const r = await run('push', [localFolder({ 'a.txt': 'a' })], { project: '@me/demo', dryRun: true }, { openDraft: async () => draft });
     expect(r.code).toBe(0);
     expect(draft.files.size).toBe(0);
     expect(draft.messages).toEqual([]);
     expect(r.all).toContain('Nothing was sent');
+    expect(seen.filter((x) => x.url.startsWith('/api/content?') && !x.url.includes(`id=${P}`))).toEqual([]);
+    expect(seen.map((x) => x.url)).toContain('/api/casfs/projects/by-handle/demo');
   });
   it('refuses a symbolic link by name, and an unknown handle', async () => {
-    routes = { 'GET /api/content': ownRow('demo') };
+    routes = { 'GET /api/content': ownRow('demo'), 'GET /api/casfs/projects/by-handle/other': () => ({ status: 404, body: { ok: false, error: { code: 'not_found' } } }) };
     const dir = localFolder({ 'a.txt': 'a' });
     fs.symlinkSync('/etc/hostname', path.join(dir, 'link'));
     const r = await run('push', [dir], { project: P }, { openDraft: async () => fakeDraft() });
@@ -290,5 +294,83 @@ describe('project handle and show', () => {
     const miss = await run('show', ['@ada/nothing'], {}, { token: null });
     expect(miss.code).not.toBe(0);
     expect(miss.all).toContain('Nothing is published');
+  });
+});
+
+describe('project release warnings', () => {
+  it('prints what the portal says did not stop the release (the cover), on stderr, and returns it in JSON', async () => {
+    routes = {
+      'GET /api/content': ownRow(),
+      'GET /api/users/me': me(),
+      [`GET /api/casfs/projects/${P}`]: () => ({ status: 200, body: { head: HEAD } }),
+      [`POST /api/casfs/projects/${P}/release`]: () => ({ status: 201, body: { ok: true, root: HEAD, tag: 'release/1', number: 1, changed: true, releaseCommit: 'c'.repeat(64), warnings: [{ code: 'cover_missing', message: 'project.json names the cover cover.png, which is not a file in this release.' }] } }),
+    };
+    const r = await run('release', [], { project: P });
+    expect(r.code).toBe(0);
+    expect(r.err.join('\n')).toContain('cover.png');
+    const j = await run('release', [], { project: P }, {}, true);
+    expect(JSON.parse(j.out.join('\n')).data.warnings).toEqual([{ code: 'cover_missing', message: 'project.json names the cover cover.png, which is not a file in this release.' }]);
+  });
+});
+
+describe('project fork', () => {
+  const NEW = '33333333-3333-4333-8333-333333333333';
+  const SRC = '44444444-4444-4444-8444-444444444444';
+  const ROOT = 'd'.repeat(64);
+  const ok = () => {
+    routes = {
+      'GET /api/users/me': me(),
+      'GET /api/casfs/published/@robutlerai/demo-aid-drone': () => ({ status: 200, body: { projectId: SRC, root: ROOT, releaseCommit: 'c'.repeat(64) } }),
+      'POST /api/content/folder': () => ({ status: 201, body: { id: NEW } }),
+      [`POST /api/casfs/projects/${NEW}`]: () => ({ status: 201, body: { ok: true } }),
+      [`POST /api/casfs/projects/${NEW}/fork-published`]: () => ({ status: 201, body: { ok: true, head: ROOT, commit: 'e'.repeat(64), releaseCommit: 'c'.repeat(64), sourceProjectId: SRC, platformBytes: 0 } }),
+    };
+  };
+  it('resolves the handle, makes a new project with --name, and forks the RELEASE root into it', async () => {
+    ok();
+    const r = await run('fork', ['@robutlerai/demo-aid-drone'], { name: 'My drone' }, {}, true);
+    expect(r.code).toBe(0);
+    expect(seen.find((x) => x.url === '/api/content/folder')?.body).toEqual({ displayName: 'My drone' });
+    expect(seen.find((x) => x.url === `/api/casfs/projects/${NEW}/fork-published`)?.body).toEqual({ sourceProjectId: SRC, root: ROOT });
+    expect(JSON.parse(r.out.join('\n')).data).toMatchObject({ id: NEW, name: 'My drone', source: { owner: 'robutlerai', handle: 'demo-aid-drone', projectId: SRC, root: ROOT }, head: ROOT });
+  });
+  it('the handle is the name when --name is absent', async () => {
+    ok();
+    const r = await run('fork', ['robutlerai/demo-aid-drone']);
+    expect(r.code).toBe(0);
+    expect(seen.find((x) => x.url === '/api/content/folder')?.body).toEqual({ displayName: 'demo-aid-drone' });
+  });
+  it("is a person's act: an API key, an agent's key and an agent account are refused before anything is made", async () => {
+    ok();
+    for (const token of [API_KEY, AGENT_KEY]) {
+      const r = await run('fork', ['@robutlerai/demo-aid-drone'], {}, { token });
+      expect(r.code).not.toBe(0);
+    }
+    routes['GET /api/users/me'] = me('agent');
+    const agent = await run('fork', ['@robutlerai/demo-aid-drone']);
+    expect(agent.code).not.toBe(0);
+    expect(writes()).toEqual([]);
+  });
+  it('nothing published under the name: nothing is made', async () => {
+    ok();
+    routes['GET /api/casfs/published/@robutlerai/demo-aid-drone'] = () => ({ status: 404, body: { ok: false, error: { code: 'not_found' } } });
+    const r = await run('fork', ['@robutlerai/demo-aid-drone']);
+    expect(r.code).not.toBe(0);
+    expect(r.all).toContain('Nothing is published');
+    expect(writes()).toEqual([]);
+  });
+  it('a refused fork names the empty project it made, and passes the code through', async () => {
+    ok();
+    routes[`POST /api/casfs/projects/${NEW}/fork-published`] = () => ({ status: 404, body: { code: 'Cas:NotFound', message: 'no such published release' } });
+    const r = await run('fork', ['@robutlerai/demo-aid-drone'], {}, {}, true);
+    expect(r.code).not.toBe(0);
+    expect(r.err.join('\n')).toContain(NEW);
+  });
+  it('refuses a malformed reference or name before any request', async () => {
+    for (const [args, opts] of [[['nope'], {}], [['@a/B_C'], {}], [[], {}], [['@a/b', 'extra'], {}], [['@a/b'], { name: 'a/b' }]] as Array<[string[], ProjectOptions]>) {
+      const r = await run('fork', args, opts);
+      expect(r.code, JSON.stringify(args)).toBe(2);
+    }
+    expect(seen).toEqual([]);
   });
 });

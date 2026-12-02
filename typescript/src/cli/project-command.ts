@@ -10,6 +10,7 @@
  *   project visibility <public|unlisted|private> --project <id|@me/slug> [--yes]
  *   project handle <slug> --project <id|@me/slug>      name it @you/<slug>
  *   project show <id|@owner/slug>                      id, owner, handle, visibility, release
+ *   project fork <@owner/slug> [--name <name>]         a new project of yours holding that project's newest release
  *
  * WHAT A PUBLISHED PROJECT IS. A project you created, released at least once, and readable by anyone (public) or by
  * anyone with its id or name (unlisted). Readers get its RELEASES, which stay put while you keep pushing new versions;
@@ -24,6 +25,13 @@
  *    project by accident.
  *  - A PUSH IS FILES ONLY. The same upload as `robutler app push`, without anything app-specific: no manifest, no
  *    libraries, no draft name. Symbolic links are refused; at most 5000 files and 256 MB per push.
+ *
+ * A FORK COPIES NOTHING. `fork` makes a new, empty project of yours, then asks the portal to start it from the published
+ * release (the same files, stored once for everyone); the source is never changed, and your copy is private until you
+ * publish it yourself. Only a person signed in as themselves makes one, as for publishing.
+ *
+ * `--project @me/<slug>` is found by one question to the portal (your own projects carrying that handle), not by paging
+ * through every project you have.
  *
  * `runProject` takes everything it touches as `ProjectDeps`, so the tests drive every command against a local server
  * with no network, no keystore and no terminal.
@@ -56,6 +64,7 @@ Commands:
   visibility <level>            public, unlisted (anyone with the link) or private
   handle <slug>                 Name the project @you/<slug>
   show <id|@owner/slug>         Show a project's owner, handle, visibility and release
+  fork <@owner/slug>            Make a new project of yours from a published project's newest release
 
 Options:
       --project <id|@me/slug>   The project to act on (or ROBUTLER_PROJECT_ID)
@@ -64,6 +73,7 @@ Options:
   -m, --message <text>          push: the version's message
       --note <text>             release: the release's note
       --yes                     visibility: do not ask (needed without a terminal for public and unlisted)
+      --name <name>             fork: the name of your new project (the handle when absent)
 `;
 
 export interface ProjectOptions {
@@ -73,6 +83,7 @@ export interface ProjectOptions {
   message?: string;
   note?: string;
   yes?: boolean;
+  name?: string;
 }
 
 export interface ProjectDeps {
@@ -99,7 +110,6 @@ const VISIBILITIES = ['public', 'unlisted', 'private'] as const;
 const PUSH_SKIP = new Set(['.git', '.robutler', 'node_modules', '.DS_Store']);
 const PUSH_MAX_FILES = 5000;
 const PUSH_MAX_BYTES = 256 * 1024 * 1024;
-const OWN_PAGES = 10;
 
 interface Ctx {
   deps: ProjectDeps;
@@ -161,6 +171,8 @@ async function dispatch(ctx: Ctx, command: string, args: string[]): Promise<unkn
       return handle(ctx, args);
     case 'show':
       return show(ctx, args);
+    case 'fork':
+      return fork(ctx, args);
     default:
       throw usage(`Unknown command: project ${clean(command, 60)}`);
   }
@@ -208,21 +220,11 @@ async function ownProject(ctx: Ctx): Promise<OwnRow> {
     me = text(who.username, 80).toLowerCase();
     if (m[1].replace(/^@/, '').toLowerCase() !== me) throw usage(`@${clean(m[1], 64)}/${slug} is not one of your projects; use @me/<handle> or an id.`);
   }
-  const hits: Array<{ row: OwnRow; createdAt: string }> = [];
-  for (let page = 1; page <= OWN_PAGES; page++) {
-    const { body } = await ctx.api.request('GET', `/api/content?projects=1&owner=me&limit=100&sort=newest&page=${page}`);
-    const items = Array.isArray(body.items) ? body.items : [];
-    for (const it of items) {
-      const r = record(it);
-      const meta = record(r.metadata);
-      if (meta.projectSlug === slug && typeof r.id === 'string' && UUID.test(r.id)) hits.push({ row: { id: r.id.toLowerCase(), name: text(r.displayName, 120) || r.id, handle: slug }, createdAt: text(r.createdAt, 40) });
-    }
-    if (items.length < 100) break;
-  }
-  if (!hits.length) throw new AppCliError('not_found', `None of your projects is named ${slug}.`, 'Set it with `robutler project handle <slug> --project <id>`.');
-  // Two projects with one handle: the oldest is the one @you/<slug> names.
-  hits.sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
-  return hits[0].row;
+  // One question: the portal answers which of YOUR projects carries the handle (the oldest, when two do).
+  const { status, body } = await ctx.api.request('GET', `/api/casfs/projects/by-handle/${slug}`, { accept: [404] });
+  const id = status === 404 ? '' : text(body.projectId, 64).toLowerCase();
+  if (!UUID.test(id)) throw new AppCliError('not_found', `None of your projects is named ${slug}.`, 'Set it with `robutler project handle <slug> --project <id>`.');
+  return ownRow(ctx, id);
 }
 
 // ---------------------------------------------------------------------------
@@ -342,7 +344,11 @@ async function release(ctx: Ctx, args: string[]): Promise<unknown> {
   if (r.changed === false) ctx.say(`${clean(project.name, 120)} is already released at this version (${text(r.tag, 40)}).`);
   else ctx.say(`Released ${clean(project.name, 120)} as ${text(r.tag, 40)} (${text(r.root, 64)}).`);
   ctx.say(project.handle ? `Readers open it as the newest release of its handle once it is public or unlisted.` : 'Name it with `robutler project handle <slug>` to give readers a stable name.');
-  return { project: project.id, root: text(r.root, 64), releaseCommit: text(r.releaseCommit, 64), number: Number(r.number) || null, tag: text(r.tag, 40), changed: r.changed !== false };
+  // What did not stop the release but should be said (today: the cover named in project.json). On stderr, even under
+  // --json, so a person always sees it; the JSON answer carries the same list.
+  const warnings = (Array.isArray(r.warnings) ? r.warnings : []).slice(0, 20).map((w) => ({ code: text(record(w).code, 60), message: text(record(w).message, 300) })).filter((w) => w.message);
+  for (const w of warnings) ctx.deps.err(`Note: ${w.message}`);
+  return { project: project.id, root: text(r.root, 64), releaseCommit: text(r.releaseCommit, 64), number: Number(r.number) || null, tag: text(r.tag, 40), changed: r.changed !== false, warnings };
 }
 
 async function countFiles(ctx: Ctx, id: string): Promise<number> {
@@ -419,4 +425,55 @@ async function show(ctx: Ctx, args: string[]): Promise<unknown> {
     ...(text(s.visibility) ? { visibility: text(s.visibility, 20) } : {}),
     release: rel.root ? { root: text(rel.root, 64), commit: text(rel.commit, 64), number: Number(rel.number) || null } : null,
   };
+}
+
+// ---------------------------------------------------------------------------
+// fork
+// ---------------------------------------------------------------------------
+
+/** `@owner/slug` (or `owner/slug`, or `@me/slug` for your own) as the published release it names now. */
+async function resolvePublished(ctx: Ctx, ref: string): Promise<{ owner: string; slug: string; projectId: string; root: string }> {
+  const m = /^@?([^/]+)\/([^/]+)$/.exec(ref);
+  if (!m || !OWNER.test(m[1]) || !SLUG.test(m[2])) throw usage('Usage: robutler project fork <@owner/slug> [--name <name>]');
+  let owner = m[1].replace(/^@/, '');
+  if (owner.toLowerCase() === 'me') {
+    const body = (await ctx.api.request('GET', '/api/users/me')).body;
+    owner = text(record(body.user ?? body).username, 80);
+    if (!OWNER.test(owner)) throw new AppCliError('bad_answer', `${ctx.api.portalHost} answered without your user name.`);
+  }
+  const { status, body } = await ctx.api.request('GET', `/api/casfs/published/@${encodeURIComponent(owner)}/${m[2]}`, { accept: [404] });
+  if (status === 404) throw new AppCliError('not_found', `Nothing is published as @${clean(owner, 64)}/${m[2]}.`, 'A handle names a project only once it is released and public or unlisted.');
+  const projectId = text(body.projectId, 64).toLowerCase();
+  const root = text(body.root, 64);
+  if (!UUID.test(projectId) || !/^[0-9a-f]{64}$/.test(root)) throw new AppCliError('bad_answer', `${ctx.api.portalHost} answered without a release.`);
+  return { owner, slug: m[2], projectId, root };
+}
+
+async function fork(ctx: Ctx, args: string[]): Promise<unknown> {
+  const ref = (args[0] ?? '').trim();
+  if (args.length !== 1 || !ref) throw usage('Usage: robutler project fork <@owner/slug> [--name <name>]');
+  const name = typeof ctx.opts.name === 'string' && ctx.opts.name.trim() ? ctx.opts.name.trim() : null;
+  if (name !== null && !NAME.test(name)) throw usage('A project name is 1 to 120 characters, without "/" or "\\".');
+  const shape = /^@?([^/]+)\/([^/]+)$/.exec(ref);
+  if (!shape || !OWNER.test(shape[1]) || !SLUG.test(shape[2])) throw usage('Usage: robutler project fork <@owner/slug> [--name <name>]');
+  requireSignIn(ctx);
+  // The portal refuses anyone else too; asked first so nothing is made for a key that could not finish.
+  await assertPerson(ctx.api, 'remix a project');
+  const src = await resolvePublished(ctx, ref);
+  const title = name ?? src.slug;
+  const folder = record((await ctx.api.request('POST', '/api/content/folder', { body: { displayName: title } })).body);
+  const id = text(folder.id, 64).toLowerCase();
+  if (!UUID.test(id)) throw new AppCliError('bad_answer', `${ctx.api.portalHost} answered without a folder id.`);
+  await ctx.api.request('POST', `/api/casfs/projects/${id}`);
+  let r: Record<string, unknown>;
+  try {
+    r = record((await ctx.api.request('POST', `/api/casfs/projects/${id}/fork-published`, { body: { sourceProjectId: src.projectId, root: src.root } })).body);
+  } catch (error) {
+    // The empty project stays (nothing is deleted on someone's behalf); say which one it is.
+    ctx.deps.err(`Made the empty project ${clean(title, 120)} (${id}), but it could not be started from @${clean(src.owner, 64)}/${src.slug}.`);
+    throw error;
+  }
+  ctx.say(`Made ${clean(title, 120)} (${id}) from @${clean(src.owner, 64)}/${src.slug}, release ${text(r.head, 64) || src.root}. It is yours and private.`);
+  ctx.say(`Next: \`robutler project push <dir> --project ${id}\` to change it.`);
+  return { id, name: title, source: { owner: src.owner, handle: src.slug, projectId: src.projectId, root: src.root }, head: text(r.head, 64) || null, commit: text(r.commit, 64) || null };
 }

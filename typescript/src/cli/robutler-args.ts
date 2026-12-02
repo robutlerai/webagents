@@ -30,7 +30,7 @@ Options:
   robutler app <command> ...         Your apps: create, link, push, status, release, hooks, secrets, logs, token
   robutler agent <command> ...       Sign a device in as an agent: login, logout, devices
   robutler files <command> ...       Your files: ls, stat, get, put, rm, mv, cp, mkdir, log, diff, restore, share, trash, search, projects
-  robutler project <command> ...     Publish your own projects: create, push, release, visibility, handle, show
+  robutler project <command> ...     Publish your own projects: create, push, release, visibility, handle, show, fork
   robutler lib add <pkg>@<version>   Add an npm package as a library apps can pin (--from widget.json for all)
   robutler doctor                    Check this setup, including whether \`robutler\` is on PATH
 

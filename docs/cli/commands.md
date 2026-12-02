@@ -136,11 +136,16 @@ robutler project release --project @me/aid-drone --note "first"   # the current 
 robutler project visibility public --project @me/aid-drone        # or unlisted (anyone with the link), or private
 robutler project handle aid-drone --project <id>                  # name an existing project
 robutler project show @someone/aid-drone                          # owner, handle, release; no sign-in needed
+robutler project fork @someone/aid-drone --name "My drone"        # a new project of yours from its newest release
 ```
 
 A published project is a project you created, released at least once, and readable by anyone (`public`) or by anyone who has its id or name (`unlisted`). Readers get its releases, which stay as they were while you keep pushing new versions, and its current version; `@owner/<handle>` always names the newest release, and an app can open a project by that name. `push` is the same upload as `robutler app push` without anything app-specific: every file of the folder except `.git`, `.robutler`, `node_modules` and `.DS_Store`, at most 5000 files and 256 MB, no symbolic links; files that are no longer in the folder are removed from the new version. `--project` takes an id, or `@me/<handle>` for one of your own projects (`ROBUTLER_PROJECT_ID` works too).
 
 `release`, `visibility` and `handle` are for the person who created the project, signed in with `robutler login`; an API key, an agent's key and an agent account are refused. `visibility public` and `visibility unlisted` print the project's name and how many files it holds, then ask; without a terminal they need `--yes`. A project inside a folder that other people can see or reach cannot be made public or unlisted: move it out first. `private` closes every public or unlisted link to the project; if a folder it sits in is itself public, the project can still be read through that folder, and `visibility` says so. A handle is unique among your own projects (`handle_taken` otherwise).
+
+`release` also sets the project's cover when `project.json` at the top of the project names one, as `"cover": "<path in the project>"` (a PNG, JPEG or WebP image of at most 2 MB). A cover you chose yourself on the project's page is kept. A missing or unusable cover never stops a release: `release` prints a note saying why it was not used.
+
+`fork` makes a new, private project of yours that starts as a published project's newest release: nothing is copied, and the published project is never changed. Name it with `--name` (the handle is used otherwise). Like publishing, it needs a person signed in with `robutler login`.
 
 See [Publish](./deploy.md), [Sign a device in](./agent-login.md) and [Project Files](../api/casfs.md).
 
