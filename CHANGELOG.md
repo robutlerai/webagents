@@ -7,6 +7,44 @@ or **[rs]** (the Rust crates).
 Entries describe each change in terms of what a developer has to edit, because
 most of them are breaking.
 
+## Unreleased
+
+### Fixed
+
+- **The sign-in is one store in every environment, and nothing waits on a keystore** [both].
+  On Linux the keystore a keyring library reaches depends on the environment.
+  It is the Secret Service when a D-Bus session answers, and the kernel
+  keyring (or nothing) when none does. So `login` in one shell could report
+  "saved in the system keychain" while the next command said "not signed in".
+  A locked Secret Service also made the save wait forever. On Linux the CLI
+  sign-in is now always kept in the owner-only file (`~/.webagents/secrets/cli.json`,
+  0600 in a 0700 folder). That file is the same in every shell, over SSH, under
+  cron and in a container. A sign-in an earlier version saved in a keystore is
+  read from there once and moved into the file. `logout` removes both. On
+  macOS and Windows the keychain is still used, but every call gives up after
+  5 seconds and falls back to the owner-only file. The sign-in counts as saved
+  in the keychain only once the keychain gives it back. After any fallback,
+  reads look in the file first, so the value written last is the value read.
+  In TypeScript a keystore write runs in a child process that is killed at
+  the deadline, because a stuck write also blocks `process.exit`. `login`
+  prints "Signed in as @name" before it saves, and then says where the sign-in
+  is kept. Secrets other than the sign-in (`SecretStore`) get the same
+  deadline, read-back and fallback order. Nothing to change in your code.
+- **`robutler app` names the portal a folder is bound to** [ts]. A folder
+  bound to an app on one portal, run while signed in to another, said "This
+  folder is not bound to an app". It now says which portal it is bound to and
+  which one you are signed in to, and gives the `robutler login --url` line
+  that reaches the bound app.
+- **The test suites never touch your real `~/.webagents`** [both]. Both
+  suites point HOME at a throwaway folder for the whole run. A guard test
+  fails if that stops being true.
+- **The PATH note no longer appears when `robutler` is reachable** [ts]. It
+  checked only whether npm's global bin folder was on PATH, so a `robutler`
+  reached through a link in another PATH folder (such as `~/.local/bin`) was
+  reported as "command not found". It now searches PATH for the command, as
+  `command -v` does. If the first match is a different `robutler` than the
+  one npm installed, `doctor` warns and names it.
+
 ## 0.3.11 (2026-12-01)
 
 ### Added

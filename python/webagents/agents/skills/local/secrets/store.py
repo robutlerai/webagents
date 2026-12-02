@@ -211,6 +211,13 @@ class SecretStore:
         #: Old `webagents:` items the last `delete` could not remove without a
         #: dialog, as `{item, account}`: `logout` and `secrets remove` say so.
         self.left_behind: List[Dict[str, str]] = []
+        #: The last write the keystore refused or did not answer: `{name, reason, path}`.
+        self._write_fallback: Optional[Dict[str, str]] = None
+
+    def last_write_fallback(self) -> Optional[Dict[str, str]]:
+        """Where the last write went instead of the keystore, and why, when the keystore was present but refused it
+        (a locked Linux Secret Service, one that did not answer). None after a write the keystore took."""
+        return self._write_fallback
 
     # -- reporting ---------------------------------------------------------
 
@@ -306,6 +313,12 @@ class SecretStore:
         ``None``, which every caller already treats as "not stored"."""
         _assert_valid_name(name)
         if self._keyring is not None:
+            # The last write went to the file (refused, did not answer, or not read back): the file has the value
+            # written last, so it answers first and an older keystore copy cannot.
+            if self._access.file_wins():
+                written_last = self._read_file_map().get(name)
+                if written_last is not None:
+                    return written_last
             value, outcome = self._access.get(name)
             if outcome == "adopted":
                 # Copied from the old shared name just now: list it as this
@@ -336,8 +349,12 @@ class SecretStore:
             # the item needs macOS to ask and nobody can answer.
             from .keychain_ux import KeychainDialogBlocked
 
+            self._write_fallback = None
             try:
                 self._access.set(name, value)
+                # Said to be in the keystore only once the keystore gives it back.
+                if not self._access.verify(name, value):
+                    raise RuntimeError("it did not give the value back after saving it")
             except KeychainDialogBlocked:
                 raise
             except Exception as error:  # noqa: BLE001 - a keystore that refuses the write
@@ -347,17 +364,31 @@ class SecretStore:
                 # to the 0600 fallback file instead, with the reason, so a
                 # sign-in the person just approved is not lost to an uncaught
                 # error. `get` reads that copy back; `delete` sweeps both.
-                logger.warning(
-                    'the OS keystore refused to store secret "%s" (%s); wrote it as PLAINTEXT to %s instead',
-                    name,
-                    error,
-                    self._file_path,
-                )
+                #
+                # QUIET IS HONOURED HERE TOO, as in the TypeScript store: a quiet caller
+                # (the sign-in) reads the reason from `last_write_fallback()` and says it in its own words, so a
+                # sign-in that worked does not read like a failure. A store that is not quiet still warns here.
+                reason = (str(error).splitlines() or [""])[0].strip() or type(error).__name__
+                self._write_fallback = {"name": name, "reason": reason, "path": str(self._file_path)}
+                if not self._quiet:
+                    logger.warning(
+                        'the OS keystore refused to store secret "%s" (%s); wrote it as PLAINTEXT to %s instead',
+                        name,
+                        reason,
+                        self._file_path,
+                    )
                 values = self._read_file_map()
                 values[name] = value
                 self._write_file_map(values)
                 self.note_index(name, True)
+                self._access.mark_fallback(reason)
                 return "file"
+            # The keystore has it now: an older copy in the file must not outlive it, and reads go to the keystore.
+            values = self._read_file_map()
+            if name in values:
+                del values[name]
+                self._write_file_map(values)
+            self._access.clear_fallback()
             # THE INDEX IS MAINTAINED HERE, not by the caller (2026-09-24).
             # `note_index` was public and every caller had to remember it;
             # `SecretsSkill` did, the CLI's `secrets set` did not, and neither

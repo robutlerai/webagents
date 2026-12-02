@@ -48,7 +48,7 @@ def test_sends_only_the_challenge_in_the_link_and_the_verifier_to_the_exchange(s
 
     result = auth.code_login(ask=lambda _q: " abcd-efgh ", say=lines.append, base="https://portal.example/", post=post)
 
-    assert result == {"username": "ada", "auth_type": "jwt"}
+    assert result == {"username": "ada", "auth_type": "jwt", "token": "tok"}
     link = next(l for l in lines if "/cli/auth?mode=code&challenge=" in l).strip()
     challenge = parse_qs(urlparse(link).query)["challenge"][0]
     url, payload = sent[0]

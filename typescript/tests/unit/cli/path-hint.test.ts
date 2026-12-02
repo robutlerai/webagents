@@ -20,6 +20,7 @@ import {
   hintLines,
   hintOnce,
   pathFixLines,
+  resolveOnPath,
   type PathIo,
 } from '../../../src/cli/path-hint';
 import { robutlerCommand, USAGE } from '../../../src/cli/robutler-args';
@@ -60,7 +61,7 @@ describe('where npm put the command', () => {
 
 describe('whether PATH reaches it', () => {
   it("the owner's case: the global bin is not on PATH", () => {
-    expect(commandFacts(OWNER_FILE, io())).toEqual({ command: 'robutler', binDir: OWNER_BIN, onPath: false });
+    expect(commandFacts(OWNER_FILE, io())).toEqual({ command: 'robutler', binDir: OWNER_BIN, onPath: false, resolved: null, sameCommand: false });
   });
 
   it('on PATH as it is, with a trailing slash, or through a link', () => {
@@ -79,9 +80,61 @@ describe('whether PATH reaches it', () => {
     const prefix = 'C:\\Users\\u\\AppData\\Roaming\\npm';
     const file = `${prefix}\\node_modules\\robutler\\node_modules\\webagents\\dist\\cli\\robutler.js`;
     const off = io({ platform: 'win32', env: { Path: 'C:\\Windows;C:\\Program Files\\nodejs' }, files: [`${prefix}\\robutler.cmd`] });
-    expect(commandFacts(file, off)).toEqual({ command: 'robutler', binDir: prefix, onPath: false });
+    expect(commandFacts(file, off)).toEqual({ command: 'robutler', binDir: prefix, onPath: false, resolved: null, sameCommand: false });
     const on = io({ platform: 'win32', env: { Path: 'C:\\Windows;c:\\users\\u\\appdata\\roaming\\npm\\' }, files: [`${prefix}\\robutler.cmd`] });
     expect(commandFacts(file, on)?.onPath).toBe(true);
+  });
+});
+
+describe('what the shell would run', () => {
+  // npm's folder is not on PATH, but ~/.local/bin is, and it holds a link to the command npm installed.
+  const viaLocalBin = () =>
+    io({
+      files: [`${OWNER_BIN}/robutler`, '/home/u/.local/bin/robutler'],
+      links: { '/home/u/.local/bin/robutler': `${OWNER_BIN}/robutler` },
+    });
+
+  it('a link in another PATH folder is on PATH, as `command -v robutler` says', () => {
+    expect(commandFacts(OWNER_FILE, viaLocalBin())).toEqual({
+      command: 'robutler',
+      binDir: OWNER_BIN,
+      onPath: true,
+      resolved: '/home/u/.local/bin/robutler',
+      sameCommand: true,
+    });
+    expect(commandCheck(commandFacts(OWNER_FILE, viaLocalBin())!, { platform: 'linux', env: {} })).toEqual({
+      name: 'command',
+      status: 'ok',
+      detail: '`robutler` is on PATH (/home/u/.local/bin/robutler)',
+    });
+  });
+
+  it('the first PATH folder wins, and a different command found first is named in doctor', () => {
+    const other = io({ files: [`${OWNER_BIN}/robutler`, '/usr/local/bin/robutler', '/home/u/.local/bin/robutler'] });
+    const facts = commandFacts(OWNER_FILE, other)!;
+    expect(facts.resolved).toBe('/home/u/.local/bin/robutler');
+    expect(facts.sameCommand).toBe(false);
+    const check = commandCheck(facts, { platform: 'linux', env: {} });
+    expect(check.status).toBe('warn');
+    expect(check.detail).toBe(`\`robutler\` runs /home/u/.local/bin/robutler, not the one npm installed in ${OWNER_BIN}`);
+  });
+
+  it('Windows: tries the PATHEXT names, as cmd.exe does', () => {
+    const win = io({ platform: 'win32', env: { Path: 'C:\\Windows;C:\\tools', PATHEXT: '.COM;.EXE;.CMD' }, files: ['C:\\tools\\robutler.cmd'] });
+    expect(resolveOnPath('robutler', win)).toBe('C:\\tools\\robutler.cmd');
+    expect(resolveOnPath('robutler', io({ platform: 'win32', env: { Path: 'C:\\Windows' }, files: [] }))).toBeNull();
+  });
+
+  it('no hint when the shell finds the command, however it is reached', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'path-hint-resolve-'));
+    try {
+      const seen = path.join(dir, 'seen');
+      const said: string[] = [];
+      expect(hintOnce(OWNER_FILE, seen, (t) => said.push(t), { isTTY: true, io: viaLocalBin() })).toBe(false);
+      expect(said).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -90,7 +143,7 @@ describe('asked from npx', () => {
     expect(isNpxRun('/home/u/.npm/_npx/1a2b/node_modules/robutler/node_modules/webagents/dist/cli/doctor.js')).toBe(true);
     expect(isNpxRun('C:\\Users\\u\\AppData\\Local\\npm-cache\\_npx\\1a2b\\node_modules\\x.js')).toBe(true);
     expect(isNpxRun(OWNER_FILE)).toBe(false);
-    expect(commandFactsAt('/home/u/.local/node-v24.22.0', io())).toEqual({ command: 'robutler', binDir: OWNER_BIN, onPath: false });
+    expect(commandFactsAt('/home/u/.local/node-v24.22.0', io())).toEqual({ command: 'robutler', binDir: OWNER_BIN, onPath: false, resolved: null, sameCommand: false });
     expect(commandFactsAt('/usr/local', io())).toBeNull();
   });
 });
@@ -115,19 +168,19 @@ describe('the line that fixes it', () => {
 
   it('the doctor line: ok when reached, a warning with the fix when not', () => {
     const env = { platform: 'linux' as const, env: { SHELL: '/bin/bash' } };
-    expect(commandCheck({ command: 'robutler', binDir: OWNER_BIN, onPath: true }, env)).toEqual({
+    expect(commandCheck({ command: 'robutler', binDir: OWNER_BIN, onPath: true, resolved: null, sameCommand: false }, env)).toEqual({
       name: 'command',
       status: 'ok',
       detail: `\`robutler\` is on PATH (${OWNER_BIN})`,
     });
-    const warn = commandCheck({ command: 'robutler', binDir: OWNER_BIN, onPath: false }, env);
+    const warn = commandCheck({ command: 'robutler', binDir: OWNER_BIN, onPath: false, resolved: null, sameCommand: false }, env);
     expect(warn.status).toBe('warn');
     expect(warn.detail).toContain('command not found');
     expect(warn.fix).toBe(`bash: echo 'export PATH="${OWNER_BIN}:$PATH"' >> ~/.bashrc && source ~/.bashrc`);
   });
 
   it('the run-time hint names the folder and the fix, and no developer words', () => {
-    const text = hintLines({ command: 'robutler', binDir: OWNER_BIN, onPath: false }, { platform: 'linux', env: { SHELL: '/bin/bash' } }).join('\n');
+    const text = hintLines({ command: 'robutler', binDir: OWNER_BIN, onPath: false, resolved: null, sameCommand: false }, { platform: 'linux', env: { SHELL: '/bin/bash' } }).join('\n');
     expect(text).toContain(OWNER_BIN);
     expect(text).toContain('export PATH=');
     expect(text).not.toMatch(/\u2014|widget/i);

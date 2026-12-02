@@ -55,6 +55,7 @@ import {
   cleanWithout,
   isAppId,
   readBinding,
+  boundPortals,
   repoSourcePath,
   writeBinding,
 } from './app-api';
@@ -270,6 +271,19 @@ function binding(ctx: Ctx): AppBinding {
     return bound && bound.id === id ? bound : { id };
   }
   if (!bound) {
+    // Bound, but on another portal than the one signed in to: say both, and how to reach the bound one. Never a bare
+    // "not bound" (the folder IS bound), and never a silent switch: the stored sign-in belongs to the current portal.
+    const elsewhere = boundPortals(ctx.root).filter((url) => url !== ctx.api.baseUrl);
+    if (elsewhere.length > 0) {
+      const hosts = elsewhere.map((url) => clean(url.replace(/^https?:\/\//, ''), 120));
+      throw new AppCliError(
+        'other_portal',
+        `This folder is bound to an app on ${hosts.join(', ')}, and you are signed in to ${ctx.api.portalHost}.`,
+        elsewhere.length === 1
+          ? `Run \`robutler login --url ${clean(elsewhere[0], 200)}\` to work on that app, or \`robutler app use <app id>\` to bind this folder on ${ctx.api.portalHost}.`
+          : `Run \`robutler login --url <one of them>\` to work on that app.`,
+      );
+    }
     throw new AppCliError(
       'no_app',
       `This folder is not bound to an app on ${ctx.api.portalHost}.`,

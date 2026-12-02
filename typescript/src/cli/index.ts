@@ -712,6 +712,13 @@ program
     // key means a stolen credential file is bounded in both time and scope.
     // Falls back to the pasted key only if the portal returned no token, which
     // a 2xx without a parseable body can do.
+    //
+    // "Signed in" FIRST: the sign-in is done once the portal accepted it, and saving it can take a few
+    // seconds when the system keychain is locked (`KEYSTORE_STALL_MS`). Before, a save that hung left the person
+    // with no sign the code had worked at all.
+    console.log(
+      `Signed in${result.username ? ` as @${result.username}` : ''} on ${portalUrl}.`,
+    );
     const { setToken, tokenFileNote } = await import('./credentials.js');
     const backend = await setToken(result.accessToken ?? token);
 
@@ -735,9 +742,6 @@ program
       }
     }
 
-    console.log(
-      `Signed in${result.username ? ` as @${result.username}` : ''} on ${portalUrl}.`,
-    );
     // One calm line on where the sign-in lives. When the machine's keychain is locked or absent the token goes to a
     // file only this user can read; that is the designed fallback, not a failure, so it is said as a fact.
     const note = backend === 'file' ? tokenFileNote() : null;
@@ -745,7 +749,11 @@ program
       backend === 'keystore'
         ? 'Your sign-in is saved in the system keychain.'
         : `Your sign-in is saved in ${note?.path || 'an owner-only file'}, readable only by you` +
-            (note?.keystoreRefused ? ` (the system keychain is locked: ${note.keystoreRefused}).` : ' (this machine has no system keychain).'),
+            (note?.why === 'linux'
+              ? '.'
+              : note?.keystoreRefused
+                ? ` (the system keychain could not keep it: ${note.keystoreRefused}).`
+                : ' (this machine has no system keychain).'),
     );
   });
 
@@ -1763,4 +1771,10 @@ process.argv = [...process.argv.slice(0, 2), ...hoistGlobalOptions(process.argv.
   }
 }
 
-program.parse();
+// A KEYSTORE CALL THAT STALLED KEEPS THE PROCESS ALIVE: it runs on a libuv worker that cannot be
+// cancelled (`skills/secrets/keychain-ux.ts`, `KEYSTORE_STALL_MS`), so a finished command would otherwise never
+// exit. Only then is the exit forced; a rejected action stays the unhandled rejection it always was.
+void program.parseAsync().then(async () => {
+  const { keystoreStalled } = await import('../skills/secrets/keychain-ux.js');
+  if (keystoreStalled()) process.exit(typeof process.exitCode === 'number' ? process.exitCode : 0);
+});

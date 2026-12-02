@@ -575,6 +575,12 @@ class TestARefusingKeystore:
         store = SecretStore(namespace="cli", keyring_module=self.Locked(), unavailable_reason="plain", file_path=file, quiet=True)
         with caplog.at_level("WARNING"):
             assert store.set("platform_token", DUMMY) == "file"
+        # Quiet: the caller (the sign-in) says it in its own words, from the reason kept here.
+        assert "unlock prompt was dismissed" in store.last_write_fallback()["reason"]
+        assert caplog.text == ""
+        loud = SecretStore(namespace="cli", keyring_module=self.Locked(), unavailable_reason="plain", file_path=file, quiet=False)
+        with caplog.at_level("WARNING"):
+            assert loud.set("platform_token", DUMMY) == "file"
         assert "unlock prompt was dismissed" in caplog.text
         assert DUMMY not in caplog.text
         assert json.loads(file.read_text()) == {"platform_token": DUMMY}

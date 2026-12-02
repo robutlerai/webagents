@@ -231,7 +231,7 @@ class TestAccount:
         result = runner.invoke(app, ["login", "--token", "rok_good", "--url", "http://portal.test/"])
         assert result.exit_code == 0, result.output
         assert "platform.url set to http://portal.test" in result.output
-        assert "Authenticated as @me on http://portal.test." in result.output
+        assert "Signed in as @me on http://portal.test." in result.output
         assert get_token() == "jwt-exchanged"
 
     def test_link_show_on_an_unlinked_folder(self):

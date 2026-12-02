@@ -235,6 +235,15 @@ let keyringProbe: Promise<{ mod: KeyringModule | null; reason: string }> | null 
  */
 let realKeyring: KeyringModule | null = null;
 
+/**
+ * For tests: the keyring module every store opened from now on gets (a fake that hangs, say), or `undefined` to load
+ * the real one again. A fake is never treated as the macOS keychain.
+ */
+export function setKeyringForTests(mod: KeyringModule | null | undefined, reason = 'set for a test'): void {
+  realKeyring = null;
+  keyringProbe = mod === undefined ? null : Promise.resolve({ mod, reason: mod ? '' : reason });
+}
+
 function loadKeyring(): Promise<{ mod: KeyringModule | null; reason: string }> {
   if (keyringProbe) return keyringProbe;
   keyringProbe = (async () => {
@@ -434,6 +443,12 @@ export class SecretStore implements SecretStoreLike {
   async get(name: string): Promise<string | null> {
     assertValidName(name);
     if (this.access) {
+      // The last write went to the file (refused, did not answer, or not read back): the file has the value written
+      // last, so it answers first and an older keystore copy cannot.
+      if (await this.access.fileWins()) {
+        const map = await this.readFileMap();
+        if (Object.prototype.hasOwnProperty.call(map, name)) return map[name];
+      }
       const { value, outcome } = await this.access.get(name);
       // Copied from the old shared name just now: list it as this SDK's own.
       if (outcome === 'adopted') await this.noteIndex(name, true);
@@ -460,8 +475,11 @@ export class SecretStore implements SecretStoreLike {
     if (this.access) {
       // Throws `KeychainDialogBlocked` (the one sentence) when replacing the
       // item needs macOS to ask and nobody can answer.
+      this.writeFallback = null;
       try {
         await this.access.set(name, value);
+        // Said to be in the keystore only once the keystore gives it back.
+        if (!(await this.access.verify(name, value))) throw new Error('it did not give the value back after saving it');
       } catch (error) {
         if (error instanceof KeychainDialogBlocked) throw error;
         // A keystore that is present but refuses the write: a locked Linux
@@ -491,8 +509,16 @@ export class SecretStore implements SecretStoreLike {
         map[name] = value;
         await this.writeFileMap(map);
         await this.noteIndex(name, true);
+        await this.access.markFallback(reason);
         return 'file';
       }
+      // The keystore has it now: an older copy in the file must not outlive it, and reads go to the keystore again.
+      const map = await this.readFileMap();
+      if (Object.prototype.hasOwnProperty.call(map, name)) {
+        delete map[name];
+        await this.writeFileMap(map);
+      }
+      await this.access.clearFallback();
       // THE INDEX IS MAINTAINED HERE, not by the caller (2026-09-24), matching
       // `python/webagents/agents/skills/local/secrets/store.py`. `noteIndex`
       // was public and each caller had to remember it: `SecretsSkill` did, and

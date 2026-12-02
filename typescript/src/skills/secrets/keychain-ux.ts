@@ -657,6 +657,159 @@ export interface KeychainRead {
 
 const ABSENT: KeychainRead = { value: null, outcome: 'absent' };
 
+// ---------------------------------------------------------------------------
+// A keystore that never answers (Linux, Windows)
+// ---------------------------------------------------------------------------
+
+/**
+ * How long a Linux or Windows keystore call may take before this SDK stops waiting for it.
+ *
+ * WHY. With a locked login keyring, `robutler login --code` accepted the code and then hung forever: the
+ * token save went to the Secret Service over D-Bus, the login keyring was locked, and the unlock prompt either went to
+ * a desktop nobody was looking at or had nowhere to go (SSH). Nothing came back, so nothing returned. Reads block the
+ * same way, so every later command would have hung as well. The workaround was an unreachable
+ * `DBUS_SESSION_BUS_ADDRESS`.
+ *
+ * `@napi-rs/keyring`'s own abort signal does NOT help here (measured): the call is already running on a
+ * libuv worker, so the signal never rejects the promise. Hence the race against our own timer, and hence
+ * {@link keystoreStalled}: the stuck worker keeps the event loop alive, so the CLI exits explicitly once its command is
+ * done (`cli/index.ts`).
+ */
+export const KEYSTORE_STALL_MS = 5_000;
+
+const STALL_MS_KEY = Symbol.for('webagents.keystoreStallMs');
+
+/** For tests: the stall time every new `KeychainAccess` uses (null restores {@link KEYSTORE_STALL_MS}). */
+export function setKeystoreStallForTests(ms: number | null): void {
+  (globalThis as { [STALL_MS_KEY]?: number | null })[STALL_MS_KEY] = ms;
+}
+
+function defaultStallMs(): number {
+  return (globalThis as { [STALL_MS_KEY]?: number | null })[STALL_MS_KEY] ?? KEYSTORE_STALL_MS;
+}
+
+/**
+ * The marker a write that went to the fallback file leaves beside it (`<namespace>.keystore-stalled`): while it is
+ * there, reads look in that file FIRST, so the value written last is the value read, whichever store holds an older
+ * one. The next write the keystore takes, and reads back, removes it.
+ */
+export const STALL_MARKER_FILE = 'keystore-stalled';
+
+/** A Linux or Windows keystore call that did not answer in time. A plain error, so the store falls back to the file. */
+export class KeystoreStalled extends Error {
+  constructor(seconds: number) {
+    super(`it did not answer within ${seconds} s`);
+    this.name = 'KeystoreStalled';
+  }
+}
+
+/**
+ * Set by the first stall in this process: later calls skip the keystore at once instead of waiting again. On
+ * `globalThis`, not in a module variable, because this module can be loaded twice in one process (`./keychain-ux` and
+ * `./keychain-ux.js` are two instances under tsx and vitest), and the CLI's exit check must see the store's stall.
+ */
+const STALL_KEY = Symbol.for('webagents.keystoreStall');
+type StallHolder = { [STALL_KEY]?: KeystoreStalled | null };
+
+function currentStall(): KeystoreStalled | null {
+  return (globalThis as StallHolder)[STALL_KEY] ?? null;
+}
+
+function noteStall(stall: KeystoreStalled): void {
+  (globalThis as StallHolder)[STALL_KEY] = stall;
+}
+
+/** Whether a keystore call stalled in this process, which leaves a worker that keeps the process alive. */
+export function keystoreStalled(): boolean {
+  return currentStall() !== null;
+}
+
+/** For tests: forget this process's stall. */
+export function resetKeystoreStall(): void {
+  (globalThis as StallHolder)[STALL_KEY] = null;
+}
+
+/** Race a keystore call against the stall timer. The call itself cannot be cancelled, only stopped being waited for. */
+async function withinStall<T>(stallMs: number, call: (stop: AbortSignal) => Promise<T>): Promise<T> {
+  const earlier = currentStall();
+  if (earlier) throw earlier;
+  const stop = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stalled = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      stop.abort();
+      reject(new KeystoreStalled(Math.round(stallMs / 100) / 10));
+    }, stallMs);
+  });
+  try {
+    return await Promise.race([call(stop.signal), stalled]);
+  } catch (error) {
+    if (error instanceof KeystoreStalled) noteStall(error);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The real `@napi-rs/keyring` as a URL a child process can import, or null when it cannot be resolved from here. */
+function keyringModuleUrl(): string | null {
+  try {
+    const resolve = (import.meta as ImportMeta & { resolve?: (specifier: string) => string }).resolve;
+    return typeof resolve === 'function' ? resolve('@napi-rs/keyring') : null;
+  } catch {
+    return null;
+  }
+}
+
+/** What the child runs: one write or delete, the value read from stdin. */
+const CHILD_SCRIPT = [
+  'const [url, kind, service, account] = process.argv.slice(1);',
+  'let value = "";',
+  'for await (const chunk of process.stdin) value += chunk;',
+  'const { Entry } = await import(url);',
+  'const entry = new Entry(service, account);',
+  'if (kind === "set") { entry.setPassword(value); process.stdout.write("ok"); }',
+  // A read-back answers only whether the value matches: the secret itself never leaves the child.
+  'else if (kind === "check") process.stdout.write(entry.getPassword() === value ? "true" : "false");',
+  'else process.stdout.write(entry.deletePassword() ? "true" : "false");',
+].join('\n');
+
+/** Run one keystore write, delete or read-back check in a child process, killed when `stop` fires. */
+async function keystoreChild(
+  url: string,
+  kind: 'set' | 'delete' | 'check',
+  service: string,
+  name: string,
+  value: string,
+  stop: AbortSignal,
+): Promise<void | boolean> {
+  const { spawn } = await import('node:child_process');
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', CHILD_SCRIPT, url, kind, service, name], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (chunk) => (out += chunk));
+    child.stderr.on('data', (chunk) => (err += chunk));
+    stop.addEventListener('abort', () => child.kill('SIGKILL'), { once: true });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (stop.aborted) return; // The stall already answered.
+      if (code !== 0) {
+        // The keyring's own message (a D-Bus error, a refused unlock), not the child's stack.
+        const lines = err.split('\n');
+        const line = lines.find((l) => /^\w*Error: /.test(l))?.replace(/^\w*Error: /, '') ?? '';
+        reject(new Error(line.trim() || `the keystore helper exited with ${code}`));
+        return;
+      }
+      resolve(kind === 'set' ? undefined : out.trim() === 'true');
+    });
+    child.stdin.end(value);
+  });
+}
+
 function aborted(error: unknown): boolean {
   const e = error as { name?: string; message?: string } | null;
   return Boolean(e && (e.name === 'AbortError' || e.name === 'TimeoutError' || /abort|timed? ?out/i.test(e.message ?? '')));
@@ -681,18 +834,113 @@ export class KeychainAccess {
   /** The item and whether it was the old one, for the last read that was refused. */
   lastBlocked: { item: string; legacy: boolean } | null = null;
   private readonly timeoutMs: number;
+  private readonly stallMs: number;
+  /** Writes and deletes go to a killable child process: only for the real module, off macOS (`bounded`). */
+  private readonly isolateWrites: boolean;
+  /** The module the child imports; resolved from here when not given (tests give a fake). */
+  private readonly keyringUrl: string | null;
 
   constructor(
     private readonly keyring: KeyringModuleLike,
     readonly namespace: string,
     readonly secretsDir: string,
-    options: { mac?: MacKeychain | null; record?: KeychainRecord; timeoutMs?: number } = {},
+    options: { mac?: MacKeychain | null; record?: KeychainRecord; timeoutMs?: number; stallMs?: number; isolateWrites?: boolean; keyringUrl?: string } = {},
   ) {
     this.service = serviceName(namespace);
     this.legacyService = legacyServiceName(namespace);
     this.mac = options.mac === undefined ? macKeychainFor() : options.mac;
     this.record = options.record ?? new KeychainRecord(recordPath(secretsDir));
     this.timeoutMs = options.timeoutMs ?? READ_TIMEOUT_MS;
+    this.stallMs = options.stallMs ?? defaultStallMs();
+    this.isolateWrites = options.isolateWrites ?? false;
+    this.keyringUrl = options.keyringUrl ?? null;
+  }
+
+  // -- Linux and Windows: bounded calls ---------------------------------------
+
+  /** The marker beside the fallback file, one per namespace (see {@link STALL_MARKER_FILE}). */
+  get stallMarker(): string {
+    // A forward slash works on Windows too.
+    return `${this.secretsDir.replace(/[\\/]+$/, '')}/${this.namespace.replace(/[^A-Za-z0-9._-]/g, '_')}.${STALL_MARKER_FILE}`;
+  }
+
+  /** Whether the last write went to the fallback file, so a read must look there first. */
+  async fileWins(): Promise<boolean> {
+    const fs = await import('node:fs/promises');
+    return fs.access(this.stallMarker).then(
+      () => true,
+      () => false,
+    );
+  }
+
+  /** Called when a write went to the fallback file: refused, did not answer, or not read back. */
+  async markFallback(reason: string): Promise<void> {
+    const fs = await import('node:fs/promises');
+    try {
+      await fs.mkdir(this.secretsDir, { recursive: true, mode: 0o700 });
+      await fs.writeFile(this.stallMarker, `${now()} ${reason}\n`, { mode: 0o600 });
+    } catch {
+      // Without the marker a read asks the keystore first; the value is still found, in one store or the other.
+    }
+  }
+
+  /** Called when the keystore took a write and read it back. */
+  async clearFallback(): Promise<void> {
+    const fs = await import('node:fs/promises');
+    await fs.unlink(this.stallMarker).catch(() => {});
+  }
+
+  /**
+   * Whether the keystore gives back what was just written to it, asked the way a later run would ask (a separate
+   * process, for the real module off macOS). "Saved in the system keychain" is said only after this is true: a
+   * keystore that accepts a write and then cannot find it would otherwise leave a sign-in nobody can read.
+   */
+  async verify(name: string, value: string): Promise<boolean> {
+    try {
+      if (!this.mac) {
+        const url = this.isolateWrites && this.keyring.AsyncEntry ? (this.keyringUrl ?? keyringModuleUrl()) : null;
+        if (url) return (await withinStall(this.stallMs, (stop) => keystoreChild(url, 'check', this.service, name, value, stop))) === true;
+        return (await this.bounded<string | null>('get', this.service, name)) === value;
+      }
+      return this.plainGet(this.service, name) === value;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * One Linux or Windows keystore call that never waits longer than the stall time.
+   *
+   * A READ runs here, raced against the timer: a read left stuck on its libuv worker does not stop `process.exit`.
+   * A WRITE OR DELETE on the real module runs in a child process that is killed at the stall time, because a stuck
+   * `setPassword` stops even `process.exit` and `process.reallyExit` (measured against a locked Secret
+   * Service: only SIGKILL ended the process). The value goes to the child on stdin, never in its arguments, which
+   * other local users can read. A module without `AsyncEntry` (an old one, a test's fake) is called as before.
+   */
+  private async bounded<T extends string | null | boolean | void>(
+    kind: 'get' | 'set' | 'delete',
+    service: string,
+    name: string,
+    value = '',
+  ): Promise<T> {
+    const AsyncEntry = this.keyring.AsyncEntry;
+    if (!AsyncEntry) {
+      const earlier = currentStall();
+      if (earlier) throw earlier;
+      const entry = new this.keyring.Entry(service, name);
+      return (kind === 'get' ? (entry.getPassword() ?? null) : kind === 'set' ? entry.setPassword(value) : entry.deletePassword()) as T;
+    }
+    try {
+      const url = kind !== 'get' && this.isolateWrites ? (this.keyringUrl ?? keyringModuleUrl()) : null;
+      if (url) return (await withinStall(this.stallMs, (stop) => keystoreChild(url, kind as 'set' | 'delete', service, name, value, stop))) as T;
+      return await withinStall(this.stallMs, async () => {
+        const entry = new AsyncEntry(service, name);
+        return (kind === 'get' ? ((await entry.getPassword()) ?? null) : kind === 'set' ? await entry.setPassword(value) : await entry.deletePassword()) as T;
+      });
+    } catch (error) {
+      if (error instanceof KeystoreStalled) await this.markFallback(`the system keychain did not answer within ${this.stallMs / 1000} s`);
+      throw error;
+    }
   }
 
   /**
@@ -701,7 +949,10 @@ export class KeychainAccess {
    * keychain and gets the guard; any other module asks nobody anything.
    */
   static forFile(keyring: KeyringModuleLike, namespace: string, filePath: string, macOSKeychain = true): KeychainAccess {
-    return new KeychainAccess(keyring, namespace, parentOf(filePath), macOSKeychain ? {} : { mac: null });
+    const access = new KeychainAccess(keyring, namespace, parentOf(filePath), macOSKeychain ? {} : { mac: null });
+    if (!macOSKeychain || access.mac) return access;
+    // The real module, off macOS (Linux Secret Service, Windows Credential Manager): writes go to a child process.
+    return new KeychainAccess(keyring, namespace, parentOf(filePath), { mac: null, isolateWrites: true });
   }
 
   // -- reads -----------------------------------------------------------------
@@ -726,12 +977,14 @@ export class KeychainAccess {
 
   private async read(service: string, name: string, legacy: boolean): Promise<KeychainRead> {
     if (!this.mac) {
-      // No per-program dialog here (Linux, Windows): read in any run.
+      // No per-program dialog here (Linux, Windows): read in any run, but never wait on a keystore that does not
+      // answer. After a stall in this run it is not asked again; the store then reads the fallback file.
+      if (keystoreStalled()) return ABSENT;
       let value: string | null;
       try {
-        value = this.plainGet(service, name);
+        value = await this.bounded<string | null>('get', service, name);
       } catch {
-        // The Rust crate raises for "no entry" on some backends. Absent.
+        // The Rust crate raises for "no entry" on some backends, and a stall reads as absent. Absent.
         return ABSENT;
       }
       if (value === null) return ABSENT;
@@ -831,7 +1084,9 @@ export class KeychainAccess {
   /** Copy an old item to this SDK's name. The old one stays. */
   private async adopt(name: string, value: string): Promise<void> {
     try {
-      new this.keyring.Entry(this.service, name).setPassword(value);
+      if (this.mac) new this.keyring.Entry(this.service, name).setPassword(value);
+      else
+        await this.bounded<void>('set', this.service, name, value);
     } catch {
       return;
     }
@@ -866,6 +1121,9 @@ export class KeychainAccess {
         await this.record.forget(this.service, name);
         throw new KeychainDialogBlocked(await blockedSentence(this.service), this.service, name);
       }
+    } else if (!this.mac) {
+      // Throws `KeystoreStalled` after the stall time: the store writes the fallback file instead (`store.ts`).
+      await this.bounded<void>('set', this.service, name, value);
     } else {
       new this.keyring.Entry(this.service, name).setPassword(value);
     }
@@ -903,6 +1161,8 @@ export class KeychainAccess {
       }
     }
     try {
+      if (!this.mac)
+        return await this.bounded<boolean>('delete', this.service, name);
       return new this.keyring.Entry(this.service, name).deletePassword();
     } catch {
       return false;
@@ -914,7 +1174,7 @@ export class KeychainAccess {
     try {
       if (!this.mac) {
         try {
-          removed = new this.keyring.Entry(this.legacyService, name).deletePassword();
+          removed = await this.bounded<boolean>('delete', this.legacyService, name);
         } catch {
           removed = false;
         }

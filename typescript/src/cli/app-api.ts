@@ -355,6 +355,14 @@ export function readBinding(root: string, baseUrl: string): AppBinding | null {
   };
 }
 
+/** The portals this folder is bound to an app on, as written (`https://robutler.ai`). */
+export function boundPortals(root: string): string[] {
+  return Object.entries(readState(root).apps)
+    .filter(([, entry]) => entry && isAppId(entry.id))
+    .map(([url]) => url)
+    .sort();
+}
+
 /**
  * Remember which app this folder is on `baseUrl`. The file holds ids and a
  * name, never a credential, so it can be committed with the app.

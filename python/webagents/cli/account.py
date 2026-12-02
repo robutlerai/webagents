@@ -261,11 +261,10 @@ def login_command(url: Optional[str], token: Optional[str], code: bool = False) 
     machine, else a key (`--token`, or pasted). The TypeScript `login`'s steps and words (`typescript/src/cli/index.ts`)."""
     import asyncio
     import sys
-    from datetime import datetime, timedelta
 
     from .config_store import PLATFORM_URL_ENV_VAR, ConfigStore, resolve_platform_url
-    from .credentials import backend_status
-    from .state.local import get_state
+    from .credentials import token_file_note
+    from .platform.auth import save_sign_in
 
     explicit = url.strip().rstrip("/") if url else None
     resolved, resolved_from = resolve_platform_url()
@@ -276,20 +275,22 @@ def login_command(url: Optional[str], token: Optional[str], code: bool = False) 
         from .platform.auth import code_login
 
         try:
-            result = code_login(ask=input, say=print, base=portal)
+            result = code_login(ask=input, say=print, base=portal, save=False)
         except Exception as error:  # noqa: BLE001 - one line and exit 1
             print(f"Could not sign in: {error}", file=sys.stderr)
             return 1
         username = str(result.get("username") or "")
+        signed_in = {"token": result["token"]}
     elif not token and sys.stdin.isatty():
         from .platform.auth import login as browser_login
 
         try:
-            result = asyncio.run(browser_login(say=print, base=portal))
+            result = asyncio.run(browser_login(say=print, base=portal, save=False))
         except Exception as error:  # noqa: BLE001 - one line and exit 1
             print(f"Could not sign in: {error}", file=sys.stderr)
             return 1
         username = str(result.get("username") or "")
+        signed_in = {"token": result["token"]}
     else:
         if not token:
             # `/settings/api-keys` is not a page in the portal; keys are issued
@@ -308,14 +309,11 @@ def login_command(url: Optional[str], token: Optional[str], code: bool = False) 
             return 1
         username = str(checked.get("username") or "")
         # The EXCHANGED token, scoped and expiring in 7 days, not the pasted key.
-        get_state().set_credentials(
-            access_token=checked.get("token") or token,
-            auth_type="jwt",
-            username=username,
-            user_id=checked.get("user_id") or "",
-            expires_at=(datetime.utcnow() + timedelta(days=7)).isoformat(),
-            authenticated_at=datetime.utcnow().isoformat(),
-        )
+        signed_in = {"token": checked.get("token") or token, "user_id": checked.get("user_id") or ""}
+
+    # "Signed in" FIRST: the sign-in is done once the portal accepted it, and saving it can take a few
+    # seconds when the system keychain is locked. The TypeScript `login`'s words from here on.
+    print(f"Signed in{f' as @{username}' if username else ''} on {portal}.")
 
     # The token and the portal stay together: `--url` means "sign in to THAT
     # portal", so later commands have to look there too.
@@ -329,9 +327,27 @@ def login_command(url: Optional[str], token: Optional[str], code: bool = False) 
             written = ConfigStore().set("platform.url", explicit)
             print(f"platform.url set to {explicit} ({written}).")
 
-    print(f"Authenticated{f' as @{username}' if username else ''} on {portal}.")
-    keystore = backend_status().get("backend") == "keystore"
-    print("Token stored in your OS keystore." if keystore else "No OS keystore here; token stored in an owner-only file (0600).")
+    try:
+        token_value = signed_in.pop("token")
+        save_sign_in(token_value, username, **({"user_id": signed_in["user_id"]} if signed_in.get("user_id") else {}))
+    except Exception as error:  # noqa: BLE001 - one line and exit 1
+        print(f"Could not save the sign-in: {error}", file=sys.stderr)
+        return 1
+    # One calm line on where the sign-in lives. When the machine's keychain is locked or absent the token goes to a
+    # file only this user can read; that is the designed fallback, not a failure, so it is said as a fact.
+    note = token_file_note()
+    if note is None:
+        print("Your sign-in is saved in the system keychain.")
+    else:
+        refused = note.get("keystore_refused")
+        print(
+            f"Your sign-in is saved in {note.get('path') or 'an owner-only file'}, readable only by you"
+            + (
+                "."
+                if note.get("why") == "linux"
+                else f" (the system keychain could not keep it: {refused})." if refused else " (this machine has no system keychain)."
+            )
+        )
     return 0
 
 

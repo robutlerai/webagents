@@ -33,7 +33,16 @@
  *
  *   1. an explicit `--token` flag
  *   2. `WEBAGENTS_TOKEN` in the environment
- *   3. the keystore (or its 0600 file fallback)
+ *   3. the stored sign-in (below)
+ *
+ * ON LINUX THE SIGN-IN IS THE OWNER-ONLY FILE, ALWAYS. Which store `@napi-rs/keyring` reaches on Linux depends on the
+ * environment: the Secret Service when a D-Bus session answers, the kernel keyring when none does. A sign-in saved
+ * with one could not be read with the other, so `login` in one shell said "saved in the system keychain" and the
+ * next command in another said "not signed in"; and a locked Secret Service made the save wait forever. One file,
+ * 0600 in a 0700 folder, is the same store in every shell, over SSH, under cron and in a container. A sign-in an
+ * earlier version saved in a keystore is read from there once (bounded, never waited on) and moved into the file.
+ * macOS and Windows keep their keychains, which do not change with the environment; every call there is bounded
+ * too, and "saved in the system keychain" is said only after the keychain gives the token back.
  */
 
 import * as path from 'node:path';
@@ -48,7 +57,17 @@ export const TOKEN_KEY = 'platform_token';
 /** Read before the keystore. Named for the CLI, because it is the CLI's credential. */
 export const TOKEN_ENV_VAR = 'WEBAGENTS_TOKEN';
 
-async function store(profile?: string) {
+/** Whether the sign-in is kept in the owner-only file on this platform (see the module comment). */
+export function signInOnFile(platform: string = process.platform): boolean {
+  return platform === 'linux';
+}
+
+/** The store the sign-in lives in: the file on Linux, else the keychain with the file as its fallback. */
+async function signInStore(profile?: string) {
+  return store(profile, signInOnFile() ? 'file' : undefined);
+}
+
+async function store(profile?: string, backend?: 'file') {
   const { openSecretStore } = await import('../skills/secrets/store.js');
   // The FACTORY, not the constructor: it is what probes for a keystore and
   // decides the backend.
@@ -62,7 +81,25 @@ async function store(profile?: string) {
     namespace: scopedNamespace(CLI_NAMESPACE, resolved),
     secretsDir: path.join(globalDir(resolved), 'secrets'),
     quiet: true,
+    ...(backend ? { backend } : {}),
   });
+}
+
+/**
+ * Linux: a sign-in an earlier version saved in a keystore, moved into the file the first time it is needed. Bounded
+ * like every keystore call (`KEYSTORE_STALL_MS`); a keystore that does not answer or has nothing reads as absent.
+ */
+async function moveFromKeystore(profile: string | undefined, file: { set(name: string, value: string): Promise<unknown> }): Promise<string | null> {
+  try {
+    const keystore = await store(profile);
+    if (keystore.status().backend !== 'keystore') return null;
+    const value = await keystore.get(TOKEN_KEY);
+    if (!value) return null;
+    await file.set(TOKEN_KEY, value);
+    return value;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -83,7 +120,10 @@ export async function getToken(explicit?: string, profile?: string): Promise<str
   const fromEnv = process.env[TOKEN_ENV_VAR];
   if (fromEnv) return fromEnv;
   try {
-    return await (await store(profile)).get(TOKEN_KEY);
+    const signIn = await signInStore(profile);
+    const value = await signIn.get(TOKEN_KEY);
+    if (value || !signInOnFile()) return value;
+    return await moveFromKeystore(profile, signIn);
   } catch {
     // No keystore and no fallback: the caller treats null as "not logged in".
     return null;
@@ -92,12 +132,19 @@ export async function getToken(explicit?: string, profile?: string): Promise<str
 
 /** Store the token. Returns the backend it landed in. */
 export async function setToken(token: string, profile?: string): Promise<'keystore' | 'file'> {
-  const s = await store(profile);
-  // `set` returns the backend the value actually landed in, which is the
-  // honest answer rather than what was probed for at open.
+  const s = await signInStore(profile);
+  // `set` returns the backend the value actually landed in (a keychain write counts only once it is read back),
+  // which is the honest answer rather than what was probed for at open.
   const backend = await s.set(TOKEN_KEY, token);
   const refused = s.lastWriteFallback();
-  lastTokenFile = backend === 'file' ? { path: refused?.path ?? s.status().path ?? '', keystoreRefused: refused?.reason ?? null } : null;
+  lastTokenFile =
+    backend === 'file'
+      ? {
+          path: refused?.path ?? String(s.status().path ?? ''),
+          keystoreRefused: refused?.reason ?? null,
+          why: signInOnFile() ? 'linux' : refused ? 'refused' : 'no-keychain',
+        }
+      : null;
   return backend;
 }
 
@@ -106,9 +153,16 @@ export async function setToken(token: string, profile?: string): Promise<'keysto
  * refused the write (a locked Linux Secret Service), why. The store is opened quiet, so `login` says this once, in
  * plain words, after "Signed in" (2026-11-30: the store's own warning made a working sign-in read like a failure).
  */
-let lastTokenFile: { path: string; keystoreRefused: string | null } | null = null;
+export interface TokenFileNote {
+  path: string;
+  keystoreRefused: string | null;
+  /** `linux`: the sign-in always lives in the file there. `refused`: the keychain refused, stalled or lost it. */
+  why: 'linux' | 'refused' | 'no-keychain';
+}
 
-export function tokenFileNote(): { path: string; keystoreRefused: string | null } | null {
+let lastTokenFile: TokenFileNote | null = null;
+
+export function tokenFileNote(): TokenFileNote | null {
   return lastTokenFile;
 }
 
@@ -126,6 +180,8 @@ export async function clearToken(profile?: string): Promise<boolean> {
   const { KeychainDialogBlocked } = await import('../skills/secrets/keychain-ux');
   lastLeftBehind = [];
   try {
+    // The keychain-backed store, on Linux too: it removes the file copy AND any copy an earlier version left in a
+    // keystore (bounded), so signing out leaves nothing behind in either.
     const s = await store(profile);
     const removed = await s.delete(TOKEN_KEY);
     lastLeftBehind = [...s.leftBehind];
@@ -161,8 +217,9 @@ export async function tokenBlocked(profile?: string): Promise<boolean> {
 export async function backendStatus(profile?: string): Promise<Record<string, unknown>> {
   let status: Record<string, unknown>;
   try {
-    const s = await store(profile);
+    const s = await signInStore(profile);
     status = { ...s.status() };
+    if (signInOnFile()) status.reason = 'on Linux the sign-in is kept in an owner-only file, the same in every shell';
   } catch (e) {
     status = { backend: 'unavailable', reason: (e as Error).message };
   }

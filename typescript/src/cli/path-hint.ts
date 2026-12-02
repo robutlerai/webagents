@@ -19,6 +19,13 @@
  * `robutler`), so the hint would cost every user a warning and still not show.
  * The docs carry the same lines for the case where nothing can run at all.
  *
+ * WHAT COUNTS AS "ON PATH": what the shell
+ * would run, not only npm's folder. The first version asked only whether npm's
+ * global bin folder was a PATH entry, so a `robutler` reached through a link
+ * in ~/.local/bin (already on PATH) was reported "command not found" while
+ * `command -v robutler` found it. Now PATH is searched for the command itself,
+ * as the shell does; npm's folder being on PATH is one way of being found.
+ *
  * Everything that touches the machine comes in as `PathIo`, so the tests run
  * every platform's rules on any one.
  */
@@ -39,7 +46,12 @@ export interface CommandFacts {
   command: string;
   /** npm's global bin folder, where the command is. */
   binDir: string;
+  /** Whether typing the command finds one: npm's folder is on PATH, or another PATH folder has the command. */
   onPath: boolean;
+  /** What the shell would run for the command: the first match on PATH (`command -v`), or null. */
+  resolved: string | null;
+  /** Whether `resolved` is the command npm linked (same file once links are followed). False when it is another one. */
+  sameCommand: boolean;
 }
 
 const pathFor = (platform: NodeJS.Platform) => (platform === 'win32' ? nodePath.win32 : nodePath.posix);
@@ -81,6 +93,28 @@ export function isOnPath(dir: string, io: PathIo): boolean {
 }
 
 /**
+ * What the shell would run for `name`: the first PATH folder holding it, as `command -v` answers. On Windows the
+ * names PATHEXT lists (`.cmd`, `.exe`, ...) are tried as cmd.exe does. Null when no PATH folder has it.
+ */
+export function resolveOnPath(name: string, io: PathIo): string | null {
+  const p = pathFor(io.platform);
+  const raw = io.env.PATH ?? io.env.Path ?? '';
+  const names =
+    io.platform === 'win32'
+      ? (io.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean).map((ext) => `${name}${ext.toLowerCase()}`)
+      : [name];
+  for (const entry of raw.split(io.platform === 'win32' ? ';' : ':')) {
+    // An empty POSIX entry means the current folder; the shell searches it, and so does this.
+    const dir = entry || '.';
+    for (const candidate of names) {
+      const file = p.join(dir, candidate);
+      if (io.exists(file)) return file;
+    }
+  }
+  return null;
+}
+
+/**
  * The command a global install linked, where, and whether PATH reaches it.
  * Null when `file` is not part of a global npm install (a checkout, npx's
  * cache, a project's node_modules): there is no global command to find.
@@ -107,7 +141,18 @@ export function commandFactsAt(prefix: string, io: PathIo): CommandFacts | null 
   const link = (name: string) => p.join(binDir, io.platform === 'win32' ? `${name}.cmd` : name);
   const command = ['robutler', 'webagents'].find((name) => io.exists(link(name)));
   if (!command) return null;
-  return { command, binDir, onPath: isOnPath(binDir, io) };
+  const resolved = resolveOnPath(command, io);
+  const sameCommand = resolved !== null && sameFile(resolved, link(command), io);
+  return { command, binDir, onPath: isOnPath(binDir, io) || resolved !== null, resolved, sameCommand };
+}
+
+function sameFile(a: string, b: string, io: PathIo): boolean {
+  const p = pathFor(io.platform);
+  const norm = (f: string) => {
+    const real = p.normalize(io.realpath(f));
+    return io.platform === 'win32' ? real.toLowerCase() : real;
+  };
+  return norm(a) === norm(b);
 }
 
 /** A folder that can sit inside a single-quoted shell line as it is. */
@@ -141,7 +186,16 @@ export function commandCheck(facts: CommandFacts, io: Pick<PathIo, 'platform' | 
   detail: string;
   fix?: string;
 } {
-  if (facts.onPath) return { name: 'command', status: 'ok', detail: `\`${facts.command}\` is on PATH (${facts.binDir})` };
+  if (facts.onPath && facts.resolved && !facts.sameCommand) {
+    // Found, but not the one npm just installed: an older install, or a link to somewhere else, runs instead.
+    return {
+      name: 'command',
+      status: 'warn',
+      detail: `\`${facts.command}\` runs ${facts.resolved}, not the one npm installed in ${facts.binDir}`,
+      fix: `Remove or update ${facts.resolved}, or put ${facts.binDir} earlier on PATH`,
+    };
+  }
+  if (facts.onPath) return { name: 'command', status: 'ok', detail: `\`${facts.command}\` is on PATH (${facts.resolved ?? facts.binDir})` };
   return {
     name: 'command',
     status: 'warn',
