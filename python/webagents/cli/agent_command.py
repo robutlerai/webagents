@@ -246,6 +246,9 @@ def run_agent(argv: List[str], deps: AgentDeps) -> int:
             if e.fix:
                 body["fix"] = e.fix
             deps.out(json.dumps({"ok": False, "error": body}, indent=2))
+            from .output import json_failure_line  # lazy, as main.py imports output
+
+            deps.err(json_failure_line(e.message, e.fix))
         else:
             deps.err(e.message)
             if e.fix:

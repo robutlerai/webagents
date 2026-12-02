@@ -57,7 +57,8 @@ def test_json_unknown_agent_answers_the_error_envelope(tmp_path, monkeypatch):
     for argv in (["--json", "-a", "nosuch", "-p", "hi"], ["--json", "chat", "-a", "nosuch", "-p", "hi"]):
         result = runner.invoke(app, argv)
         assert result.exit_code == expected["exit"], result.output
-        document = json.loads(result.output)
+        document = json.loads(result.stdout)
+        assert result.stderr.startswith("Error: "), result.stderr
         assert document["ok"] is False
         assert document["error"]["code"] == expected["code"]
         assert document["error"]["message"] == expected["message"].format(name="nosuch", agents="my-agent")

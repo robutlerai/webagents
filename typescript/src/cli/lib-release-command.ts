@@ -19,6 +19,7 @@
  */
 
 import { AppApi, AppApiError, AppCliError, assertPerson, clean } from './app-api';
+import { jsonFailureLine } from './output';
 
 export const LIB_RELEASE_USAGE = `Usage:
   robutler lib push <name> --ref <tag>
@@ -143,6 +144,7 @@ export async function runLibRelease(input: LibReleaseInput, deps: LibReleaseDeps
     const missing = error instanceof AppApiError && Array.isArray(error.body?.missing) ? error.body!.missing.slice(0, 20).map((m) => text(m, 160)) : [];
     if (json) {
       deps.out(JSON.stringify({ ok: false, error: { code: e.code, message: e.message, ...(e.fix ? { fix: e.fix } : {}), ...(missing.length ? { missing } : {}) } }, null, 2));
+      deps.err(jsonFailureLine(e.message, e.fix));
     } else {
       deps.err(e.message);
       for (const m of missing) deps.err(`  not served: ${m}`);

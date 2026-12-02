@@ -207,7 +207,9 @@ class TestAccount:
     def test_whoami_json_is_one_envelope(self):
         result = runner.invoke(app, ["--json", "whoami"])
         assert result.exit_code == 1
-        assert json.loads(result.output)["error"]["code"] == "not_signed_in"
+        # stdout is the one document; the human line is on stderr (2026-12-02, cli/output.py json_failure_line).
+        assert json.loads(result.stdout)["error"]["code"] == "not_signed_in"
+        assert result.stderr.startswith("Error: Not signed in to 127.0.0.1:9.")
 
     def test_logout(self):
         result = runner.invoke(app, ["logout"])

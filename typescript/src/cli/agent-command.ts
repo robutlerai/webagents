@@ -33,6 +33,7 @@ import { AppCliError, clean } from './app-api';
 import { DeviceIdentity, normalizeUserCode } from '../crypto/device-identity';
 import { DeviceApiError, DeviceClient, type DeviceAuthorization, type DeviceInfo } from '../portal/device-login';
 import { DeviceStore, portalHost, type DeviceSignIn } from '../portal/device-store';
+import { jsonFailureLine } from './output';
 
 export const AGENT_USAGE = `robutler agent - sign a device in as one of your agents
 
@@ -173,6 +174,7 @@ export async function runAgent(argv: string[], deps: AgentDeps): Promise<number>
     const e = toCliError(error);
     if (json) {
       deps.out(JSON.stringify({ ok: false, error: { code: e.code, message: e.message, ...(e.fix ? { fix: e.fix } : {}) } }, null, 2));
+      deps.err(jsonFailureLine(e.message, e.fix));
     } else {
       deps.err(e.message);
       if (e.fix) deps.err(e.fix);

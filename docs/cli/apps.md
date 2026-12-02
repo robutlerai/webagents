@@ -86,7 +86,8 @@ A repository that keeps its served files in a subfolder says so in `robutler.jso
 | `app token list`, `app token revoke <id>` | Lists and revokes your release tokens |
 
 Every command takes `--json`: one JSON document on standard output, `{"ok": true, "data": ...}` or
-`{"ok": false, "error": {"code", "message", "fix"}}`, with everything else on standard error.
+`{"ok": false, "error": {"code", "message", "fix"}}`, with everything else on standard error. A failure also
+prints one `Error: <message> <fix>` line on standard error, so `robutler app status --json | grep ...` cannot hide it.
 
 Exit codes: `0` done, `1` failed, `2` the command line was wrong, `3` a release needs your acceptance, `4` the step
 continues in your browser.

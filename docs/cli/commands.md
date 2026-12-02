@@ -277,7 +277,7 @@ An unknown key is refused, and a value is typed by its key's default. See
 
 | Flag | What it does |
 |------|--------------|
-| `--json` | One JSON document on stdout: `{"ok": true, "data": ...}` or `{"ok": false, "error": {"code", "message", "fix"}}` |
+| `--json` | One JSON document on stdout: `{"ok": true, "data": ...}` or `{"ok": false, "error": {"code", "message", "fix"}}`. A failure also prints one `Error: ...` line on stderr, so a pipe cannot hide it |
 | `--profile <name>` | Separate settings, keys, sign-in and chat history, under `~/.webagents-<name>` |
 | `--max-tool-rounds <n>` | The tool rounds one turn may run, from 1 to 1000, for the chat, `-p`, `serve` and the daemon; above the agent file's `max_tool_rounds` |
 | `--token <token>` | A platform token for this run, instead of the stored sign-in |

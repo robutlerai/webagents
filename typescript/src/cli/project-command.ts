@@ -42,6 +42,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { AppApi, AppCliError, assertPerson, clean, cleanWithout } from './app-api';
+import { jsonFailureLine } from './output';
 
 /** What these commands need of a project's files. The SDK's project handle is one. */
 export interface ProjectHandle {
@@ -148,8 +149,10 @@ export async function runProject(input: { command?: string; args?: string[]; opt
       error instanceof AppCliError
         ? error
         : new AppCliError(clean((error as { code?: unknown })?.code, 80) || 'failed', cleanWithout((error as Error)?.message, deps.token ? [deps.token] : []) || 'The command failed.');
-    if (json) deps.out(JSON.stringify({ ok: false, error: { code: e.code, message: e.message, ...(e.fix ? { fix: e.fix } : {}) } }, null, 2));
-    else {
+    if (json) {
+      deps.out(JSON.stringify({ ok: false, error: { code: e.code, message: e.message, ...(e.fix ? { fix: e.fix } : {}) } }, null, 2));
+      deps.err(jsonFailureLine(e.message, e.fix));
+    } else {
       deps.err(e.message);
       if (e.fix) deps.err(e.fix);
     }

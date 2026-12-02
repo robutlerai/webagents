@@ -21,6 +21,7 @@
  */
 
 import { AppApi, AppApiError, AppCliError, assertPerson, clean } from './app-api';
+import { jsonFailureLine } from './output';
 
 export const LIB_OWNER_USAGE = `Usage:
   robutler lib create <name>
@@ -115,8 +116,10 @@ export async function runLibOwner(input: LibOwnerInput, deps: LibOwnerDeps): Pro
       error instanceof AppCliError
         ? error
         : new AppCliError(clean((error as { code?: unknown })?.code, 80) || 'failed', clean((error as Error)?.message) || 'The command failed.');
-    if (json) deps.out(JSON.stringify({ ok: false, error: { code: e.code, message: e.message, ...(e.fix ? { fix: e.fix } : {}) } }, null, 2));
-    else {
+    if (json) {
+      deps.out(JSON.stringify({ ok: false, error: { code: e.code, message: e.message, ...(e.fix ? { fix: e.fix } : {}) } }, null, 2));
+      deps.err(jsonFailureLine(e.message, e.fix));
+    } else {
       deps.err(e.message);
       if (e.fix) deps.err(e.fix);
     }

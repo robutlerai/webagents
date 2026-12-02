@@ -60,6 +60,7 @@ import {
   writeBinding,
 } from './app-api';
 import { addLib, describeLibResult, npmPinsOf, type LibAddResult } from './lib-command';
+import { jsonFailureLine } from './output';
 
 export const APP_USAGE = `robutler app - your apps on Robutler
 
@@ -221,6 +222,7 @@ export async function runApp(argv: string[], deps: AppDeps): Promise<number> {
         : new AppCliError(clean((error as { code?: unknown })?.code, 80) || 'failed', clean((error as Error)?.message) || 'The command failed.');
     if (json) {
       deps.out(JSON.stringify({ ok: false, error: { code: e.code, message: e.message, ...(e.fix ? { fix: e.fix } : {}) } }, null, 2));
+      deps.err(jsonFailureLine(e.message, e.fix));
     } else {
       deps.err(e.message);
       if (e.fix) deps.err(e.fix);

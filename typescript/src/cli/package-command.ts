@@ -23,6 +23,7 @@ import { AppApi, AppApiError, AppCliError, clean } from './app-api';
 import { runApp, type AppDeps } from './app-command';
 import { runLibOwner } from './lib-owner-command';
 import { runLibRelease } from './lib-release-command';
+import { jsonFailureLine } from './output';
 
 export const PACKAGE_USAGE = `Usage:
   robutler package release <name> [--ref <tag>] [--expect-commit <sha>] [--dry-run]
@@ -114,8 +115,10 @@ export async function runPackage(argv: string[], deps: AppDeps): Promise<number>
       error instanceof AppCliError
         ? error
         : new AppCliError(clean((error as { code?: unknown })?.code, 80) || 'failed', clean((error as Error)?.message) || 'The command failed.');
-    if (json) deps.out(JSON.stringify({ ok: false, error: { code: e.code, message: e.message, ...(e.fix ? { fix: e.fix } : {}) } }, null, 2));
-    else {
+    if (json) {
+      deps.out(JSON.stringify({ ok: false, error: { code: e.code, message: e.message, ...(e.fix ? { fix: e.fix } : {}) } }, null, 2));
+      deps.err(jsonFailureLine(e.message, e.fix));
+    } else {
       deps.err(e.message);
       if (e.fix) deps.err(e.fix);
     }

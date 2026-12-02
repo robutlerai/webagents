@@ -58,5 +58,6 @@ def test_the_command_takes_dash_a_and_answers_the_envelope_under_json(project):
     assert "There is no agent called nosuch in this folder." in refused.output
     as_json = runner.invoke(app, ["--json", "doctor", "-a", "nosuch"])
     assert as_json.exit_code == 1
-    document = json.loads(as_json.output)
+    document = json.loads(as_json.stdout)
+    assert as_json.stderr.startswith("Error: There is no agent called nosuch")
     assert document["ok"] is False and document["error"]["code"] == "agent_not_found"

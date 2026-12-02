@@ -7,6 +7,18 @@ or **[rs]** (the Rust crates).
 Entries describe each change in terms of what a developer has to edit, because
 most of them are breaking.
 
+## Unreleased
+
+### Changed
+
+- **A `--json` failure also prints one line on stderr** [both].
+  Stdout still carries exactly one document, `{"ok": false, "error": {...}}`.
+  Stderr now also gets `Error: <message> <fix>`, so a pipe such as
+  `robutler app status --json | grep '"id"'` can no longer hide a failure like
+  `not_signed_in`. A script that reads stdout needs no change. A test that
+  parses a mixed stdout+stderr capture of a failing `--json` run must read
+  stdout alone.
+
 ## python 0.3.12, typescript 0.3.14 (2026-12-01)
 
 ### Fixed
