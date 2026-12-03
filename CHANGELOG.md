@@ -9,6 +9,13 @@ most of them are breaking.
 
 ## Unreleased
 
+### Added
+
+- **Nano (XNO) as a chain seller** [py]. `x402.chain.network: nano:mainnet`
+  offers the `exact` scheme in XNO, verified from a Nano node you name
+  (`payments/x402_nano.py`), each payment bound to its request and settled
+  once across restarts. Nothing changes for an agent that does not set it.
+
 ### Changed
 
 - **A `--json` failure also prints one line on stderr** [both].
@@ -18,6 +25,11 @@ most of them are breaking.
   `not_signed_in`. A script that reads stdout needs no change. A test that
   parses a mixed stdout+stderr capture of a failing `--json` run must read
   stdout alone.
+
+### Fixed
+
+- **Chain amounts with 30 decimals** [py]. `credits_to_asset_units` no longer
+  rounds an amount past 28 significant digits.
 
 ## python 0.3.12, typescript 0.3.14 (2026-12-01)
 
