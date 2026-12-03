@@ -10,7 +10,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { browserLogin, callbackPage } from '../../../src/cli/browser-login';
+import { browserLogin, browserOpenCommand, callbackPage } from '../../../src/cli/browser-login';
 
 /** A port for this test, away from the real 8789 and from other runs. */
 function freshPort(): number {
@@ -101,5 +101,48 @@ describe('the page the browser lands on', () => {
     expect(html).not.toContain('<img');
     expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
     expect(html).toContain('&quot;quoted&quot; &amp; &#39;single&#39;');
+  });
+});
+
+describe('browserOpenCommand', () => {
+  const url = 'https://robutler.ai/api/casfs/projects/x/git/github?direction=source&repo=a%2Fb&branch=main&follow=1';
+
+  it('hands the whole URL to one argument on every platform, never through a shell', () => {
+    for (const platform of ['win32', 'darwin', 'linux'] as const) {
+      const [command, args] = browserOpenCommand(url, platform);
+      expect(command).not.toMatch(/^(cmd|cmd\.exe|sh|bash|powershell)$/i);
+      expect(args[args.length - 1]).toBe(url);
+    }
+  });
+
+  it('opens Windows URLs with rundll32, so `&` in a query string is not a command separator', () => {
+    expect(browserOpenCommand(url, 'win32')).toEqual(['rundll32', ['url.dll,FileProtocolHandler', url]]);
+  });
+});
+
+describe('codeLogin (sign-in from a machine whose browser is elsewhere)', () => {
+  it('sends only the S256 challenge in the link, and the code with its verifier to the exchange', async () => {
+    const { codeLogin } = await import('../../../src/cli/browser-login');
+    const { createHash } = await import('node:crypto');
+    const lines: string[] = [];
+    const sent: Array<{ url: string; body: { code: string; verifier: string } }> = [];
+    const fetchImpl = (async (url: string, init: { body: string }) => {
+      sent.push({ url, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ token: 'tok', username: 'ada' }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const r = await codeLogin('https://portal.example/', { print: (l) => lines.push(l), ask: async () => ' abcd-efgh ', fetchImpl });
+    expect(r).toEqual({ token: 'tok', username: 'ada' });
+    const link = lines.find((l) => l.includes('/cli/auth?mode=code&challenge='))!.trim();
+    const challenge = new URL(link).searchParams.get('challenge');
+    expect(sent[0].url).toBe('https://portal.example/api/auth/cli/exchange');
+    expect(sent[0].body.code).toBe('abcd-efgh');
+    expect(createHash('sha256').update(sent[0].body.verifier).digest('base64url')).toBe(challenge);
+    expect(link).not.toContain(sent[0].body.verifier);
+  });
+
+  it('a refused code ends with the portal\'s sentence', async () => {
+    const { codeLogin } = await import('../../../src/cli/browser-login');
+    const fetchImpl = (async () => new Response(JSON.stringify({ error: 'invalid_code', message: 'That code is not valid.' }), { status: 400 })) as unknown as typeof fetch;
+    await expect(codeLogin('https://portal.example', { print: () => {}, ask: async () => 'ABCD-EFGH', fetchImpl })).rejects.toThrow('That code is not valid.');
   });
 });

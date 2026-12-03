@@ -207,6 +207,24 @@ def unlink_folder(folder: Path, say: Callable[[str], None]) -> None:
     say(f"Unlinked from {link.get('agent_name') or link['agent_id']}.")
 
 
+def retired_exchange_reason(response: Any) -> Optional[str]:
+    """The portal's sentence when it answered 403 `key_exchange_retired`, made
+    safe to print; else None."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or body.get("error") != "key_exchange_retired":
+        return None
+    from .agent_command import clean
+
+    description = body.get("error_description")
+    sentence = clean(description, 500) if isinstance(description, str) else ""
+    return sentence or (
+        "the portal no longer exchanges API keys. Run `robutler login`, or `robutler agent login <agent>` on a device."
+    )
+
+
 def validate_key(portal: str, key: str) -> Dict[str, Any]:
     """Exchange an API key for a platform token, with the TypeScript CLI's
     reasons (`typescript/src/cli/auth-check.ts`): `{"ok": True, "token", "username"}`
@@ -221,6 +239,12 @@ def validate_key(portal: str, key: str) -> Dict[str, Any]:
         return {"ok": False, "reason": f"no response from {portal} within 15s"}
     except httpx.HTTPError as error:
         return {"ok": False, "reason": f"could not reach {portal} ({error})"}
+    if response.status_code == 403:
+        # The portal can retire the key exchange. Its answer says what to run
+        # instead, so it is shown as it is, on one line.
+        retired = retired_exchange_reason(response)
+        if retired:
+            return {"ok": False, "reason": retired, "retired": True}
     if response.status_code in (401, 403):
         return {"ok": False, "reason": "the portal rejected that key"}
     if response.status_code >= 400:
@@ -232,31 +256,41 @@ def validate_key(portal: str, key: str) -> Dict[str, Any]:
     return {"ok": True, "token": body.get("access_token"), "username": body.get("username"), "user_id": body.get("user_id")}
 
 
-def login_command(url: Optional[str], token: Optional[str]) -> int:
-    """`webagents login`: the browser at a terminal, else a key (`--token`, or
-    pasted). The TypeScript `login`'s steps and words (`typescript/src/cli/index.ts`)."""
+def login_command(url: Optional[str], token: Optional[str], code: bool = False) -> int:
+    """`webagents login`: the browser at a terminal, a one-time code (`--code`) when the browser is on another
+    machine, else a key (`--token`, or pasted). The TypeScript `login`'s steps and words (`typescript/src/cli/index.ts`)."""
     import asyncio
     import sys
-    from datetime import datetime, timedelta
 
     from .config_store import PLATFORM_URL_ENV_VAR, ConfigStore, resolve_platform_url
-    from .credentials import backend_status
-    from .state.local import get_state
+    from .credentials import token_file_note
+    from .platform.auth import save_sign_in
 
     explicit = url.strip().rstrip("/") if url else None
     resolved, resolved_from = resolve_platform_url()
     portal = explicit or resolved
     username = ""
 
-    if not token and sys.stdin.isatty():
-        from .platform.auth import login as browser_login
+    if not token and code:
+        from .platform.auth import code_login
 
         try:
-            result = asyncio.run(browser_login(say=print, base=portal))
+            result = code_login(ask=input, say=print, base=portal, save=False)
         except Exception as error:  # noqa: BLE001 - one line and exit 1
             print(f"Could not sign in: {error}", file=sys.stderr)
             return 1
         username = str(result.get("username") or "")
+        signed_in = {"token": result["token"]}
+    elif not token and sys.stdin.isatty():
+        from .platform.auth import login as browser_login
+
+        try:
+            result = asyncio.run(browser_login(say=print, base=portal, save=False))
+        except Exception as error:  # noqa: BLE001 - one line and exit 1
+            print(f"Could not sign in: {error}", file=sys.stderr)
+            return 1
+        username = str(result.get("username") or "")
+        signed_in = {"token": result["token"]}
     else:
         if not token:
             # `/settings/api-keys` is not a page in the portal; keys are issued
@@ -270,18 +304,16 @@ def login_command(url: Optional[str], token: Optional[str]) -> int:
             return 1
         checked = validate_key(portal, token)
         if not checked["ok"]:
-            print(f"Could not authenticate: {checked['reason']}", file=sys.stderr)
+            # A retired key exchange answers with its own sentence, naming what to run instead.
+            print(checked["reason"] if checked.get("retired") else f"Could not authenticate: {checked['reason']}", file=sys.stderr)
             return 1
         username = str(checked.get("username") or "")
         # The EXCHANGED token, scoped and expiring in 7 days, not the pasted key.
-        get_state().set_credentials(
-            access_token=checked.get("token") or token,
-            auth_type="jwt",
-            username=username,
-            user_id=checked.get("user_id") or "",
-            expires_at=(datetime.utcnow() + timedelta(days=7)).isoformat(),
-            authenticated_at=datetime.utcnow().isoformat(),
-        )
+        signed_in = {"token": checked.get("token") or token, "user_id": checked.get("user_id") or ""}
+
+    # "Signed in" FIRST: the sign-in is done once the portal accepted it, and saving it can take a few
+    # seconds when the system keychain is locked. The TypeScript `login`'s words from here on.
+    print(f"Signed in{f' as @{username}' if username else ''} on {portal}.")
 
     # The token and the portal stay together: `--url` means "sign in to THAT
     # portal", so later commands have to look there too.
@@ -295,9 +327,27 @@ def login_command(url: Optional[str], token: Optional[str]) -> int:
             written = ConfigStore().set("platform.url", explicit)
             print(f"platform.url set to {explicit} ({written}).")
 
-    print(f"Authenticated{f' as @{username}' if username else ''} on {portal}.")
-    keystore = backend_status().get("backend") == "keystore"
-    print("Token stored in your OS keystore." if keystore else "No OS keystore here; token stored in an owner-only file (0600).")
+    try:
+        token_value = signed_in.pop("token")
+        save_sign_in(token_value, username, **({"user_id": signed_in["user_id"]} if signed_in.get("user_id") else {}))
+    except Exception as error:  # noqa: BLE001 - one line and exit 1
+        print(f"Could not save the sign-in: {error}", file=sys.stderr)
+        return 1
+    # One calm line on where the sign-in lives. When the machine's keychain is locked or absent the token goes to a
+    # file only this user can read; that is the designed fallback, not a failure, so it is said as a fact.
+    note = token_file_note()
+    if note is None:
+        print("Your sign-in is saved in the system keychain.")
+    else:
+        refused = note.get("keystore_refused")
+        print(
+            f"Your sign-in is saved in {note.get('path') or 'an owner-only file'}, readable only by you"
+            + (
+                "."
+                if note.get("why") == "linux"
+                else f" (the system keychain could not keep it: {refused})." if refused else " (this machine has no system keychain)."
+            )
+        )
     return 0
 
 

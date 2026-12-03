@@ -23,7 +23,16 @@ Options:
   -m, --model <model>   Model to use, as provider/model
   -a, --agent <name>    Agent name to load (AGENT-<name>.md)
       --json            Print the reply as JSON (with -p)
+  -V, --version         Show the version
   -h, --help            Show this help
+
+  robutler login | logout | whoami   Your sign-in on Robutler
+  robutler app <command> ...         Your apps: create, link, push, status, release, hooks, secrets, logs, token
+  robutler agent <command> ...       Sign a device in as an agent: login, logout, devices
+  robutler files <command> ...       Your files: ls, stat, get, put, rm, mv, cp, mkdir, log, diff, restore, share, trash, search, projects
+  robutler project <command> ...     Publish your own projects: create, push, release, visibility, handle, show, fork
+  robutler lib add <pkg>@<version>   Add an npm package as a library apps can pin (--from widget.json for all)
+  robutler doctor                    Check this setup, including whether \`robutler\` is on PATH
 
 For the full command surface, use \`webagents\`.
 `;
@@ -34,10 +43,27 @@ export type RobutlerCommand =
   /** Print the message and USAGE, exit 2: an option this command does not take. */
   | { kind: 'error'; message: string }
   /** Run `webagents` with these arguments. */
-  | { kind: 'run'; argv: string[] };
+  | { kind: 'run'; argv: string[] }
+  /** `robutler app ...`: these are the arguments after `app`, run by `app-command.ts`. */
+  | { kind: 'app'; argv: string[] }
+  /** `robutler agent ...`: these are the arguments after `agent`, run by `agent-command.ts`. */
+  | { kind: 'agent'; argv: string[] }
+  /** `robutler package ...`: these are the arguments after `package`, run by `package-command.ts`. */
+  | { kind: 'package'; argv: string[] };
+
+/** The main CLI's commands `robutler` offers under their own names. */
+const PASSED_THROUGH: ReadonlySet<string> = new Set(['files', 'cas', 'project', 'doctor', 'lib', 'login', 'logout', 'whoami']);
 
 /** What `robutler <argv>` means. Refuses what it does not know, rather than ignoring it. */
 export function robutlerCommand(argv: string[]): RobutlerCommand {
+  // `robutler app ...` is this command's own: the apps of the signed-in person.
+  if (argv[0] === 'app') return { kind: 'app', argv: argv.slice(1) };
+  // `robutler agent ...` too: signing a device in as an agent.
+  if (argv[0] === 'agent') return { kind: 'agent', argv: argv.slice(1) };
+  // `robutler package ...`: one set of verbs for apps and libraries, which runs the kind's own command.
+  if (argv[0] === 'package') return { kind: 'package', argv: argv.slice(1) };
+  // `robutler files ...` (and its older name `cas`) and the sign-in commands are the main CLI's, as they are.
+  if (argv[0] !== undefined && PASSED_THROUGH.has(argv[0])) return { kind: 'run', argv };
   let agent = 'robutler';
   let model: string | undefined;
   let prompt: string | undefined;
@@ -49,6 +75,9 @@ export function robutlerCommand(argv: string[]): RobutlerCommand {
       case '-h':
       case '--help':
         return { kind: 'help' };
+      case '-V':
+      case '--version':
+        return { kind: 'run', argv: ['--version'] };
       case '-p':
       case '--prompt':
       case '-m':

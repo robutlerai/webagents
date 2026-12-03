@@ -601,3 +601,89 @@ describe("doctor's keychain line", () => {
     expect(kx.doctorLine(facts).detail).toBe('macOS keychain: nothing stored by the TypeScript CLI yet; the Python CLI keeps its own items here');
   });
 });
+
+describe('a keystore that refuses (a locked Secret Service)', () => {
+  // The Linux keyring present but locked, its unlock prompt dismissed: every
+  // call raises. A sign-in the person just approved must not be lost to an
+  // uncaught error; the value goes to the 0600 file and is read back from it.
+  const LOCKED = "Couldn't access platform storage: Secret Service: unlock prompt was dismissed";
+  class LockedEntry {
+    getPassword(): string | null {
+      throw new Error(LOCKED);
+    }
+    setPassword(): void {
+      throw new Error(LOCKED);
+    }
+    deletePassword(): boolean {
+      throw new Error(LOCKED);
+    }
+  }
+
+  it('a write lands in the file, says why, and is read back', async () => {
+    const dir = tempDir('wa-kx-locked-');
+    const file = path.join(dir, 'secrets', 'cli.json');
+    const keychain = new kx.KeychainAccess({ Entry: LockedEntry }, 'cli', path.join(dir, 'secrets'), { mac: null });
+    const store = new SecretStore({ namespace: 'cli', keyring: { Entry: LockedEntry } as never, unavailableReason: 'plain', filePath: file, quiet: false, keychain });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(await store.set('platform_token', DUMMY)).toBe('file');
+      const said = warn.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(said).toContain('unlock prompt was dismissed');
+      expect(said).not.toContain(DUMMY);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ platform_token: DUMMY });
+    if (process.platform !== 'win32') expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(await store.get('platform_token')).toBe(DUMMY);
+  });
+
+  it('a quiet store prints nothing at the write and hands the reason to its caller, never the value', async () => {
+    // `webagents login` opens the store quiet and says this itself (2026-11-30): the warning printed under quiet made
+    // a sign-in that worked read like a failure.
+    const dir = tempDir('wa-kx-locked-');
+    const file = path.join(dir, 'secrets', 'cli.json');
+    const keychain = new kx.KeychainAccess({ Entry: LockedEntry }, 'cli', path.join(dir, 'secrets'), { mac: null });
+    const store = new SecretStore({ namespace: 'cli', keyring: { Entry: LockedEntry } as never, unavailableReason: 'plain', filePath: file, quiet: true, keychain });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(await store.set('platform_token', DUMMY)).toBe('file');
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+    const note = store.lastWriteFallback();
+    expect(note).toEqual({ name: 'platform_token', reason: LOCKED, path: file });
+    expect(JSON.stringify(note)).not.toContain(DUMMY);
+    expect(await store.get('platform_token')).toBe(DUMMY);
+  });
+
+  it('a file copy stands in when the keystore has no item', async () => {
+    const items = new Map<string, string>();
+    class Entry {
+      constructor(
+        private s: string,
+        private a: string,
+      ) {}
+      getPassword() {
+        return items.get(`${this.s}\u0000${this.a}`) ?? null;
+      }
+      setPassword(value: string) {
+        items.set(`${this.s}\u0000${this.a}`, value);
+      }
+      deletePassword() {
+        return items.delete(`${this.s}\u0000${this.a}`);
+      }
+    }
+    const dir = tempDir('wa-kx-locked-');
+    const file = path.join(dir, 'secrets', 'cli.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, JSON.stringify({ platform_token: DUMMY }), { mode: 0o600 });
+    const keychain = new kx.KeychainAccess({ Entry }, 'cli', path.join(dir, 'secrets'), { mac: null });
+    const store = new SecretStore({ namespace: 'cli', keyring: { Entry } as never, unavailableReason: 'plain', filePath: file, quiet: true, keychain });
+    expect(await store.get('platform_token')).toBe(DUMMY);
+    // the keystore wins once it holds the name
+    await store.set('platform_token', OTHER_DUMMY);
+    expect(await store.get('platform_token')).toBe(OTHER_DUMMY);
+  });
+});

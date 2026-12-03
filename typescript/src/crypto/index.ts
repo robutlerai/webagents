@@ -13,6 +13,8 @@ export {
   signRequest,
   signedFetch,
   signMessage,
+  signDeviceMessage,
+  signDeviceRequest,
   contentDigest,
   randomNonce,
   buildSignatureBase,
@@ -28,4 +30,18 @@ export {
   type SignedHeaders,
   type SignedMessage,
   type MessageToSign,
+  type DeviceSignOptions,
+  type DeviceSignedHeaders,
+  type DeviceSignedMessage,
 } from './http-signature';
+// A device identity (`robutler agent login`): one Ed25519 key and no agent
+// URL, signed with in the device form (`signDeviceMessage`).
+export {
+  DeviceIdentity,
+  deviceFingerprint,
+  deviceThumbprint,
+  normalizeUserCode,
+  DEVICE_CODE_ALPHABET,
+  type DevicePublicJwk,
+  type DevicePrivateJwk,
+} from './device-identity';

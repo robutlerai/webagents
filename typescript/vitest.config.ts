@@ -4,6 +4,8 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'node',
+    // HOME is a throwaway folder in every test file, so no test can touch the real ~/.webagents.
+    setupFiles: ['tests/setup/isolated-home.ts'],
     include: [
       'tests/unit/**/*.test.ts',
       'tests/integration/**/*.test.ts',

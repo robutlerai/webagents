@@ -9,9 +9,12 @@ from .http_signature import (
     SIGNATURE_AGENT_FORMS,
     SigningError,
     SigningKey,
+    DeviceAuth,
     WebBotAuth,
+    sign_device_request,
     sign_request,
 )
+from .device_identity import DeviceIdentity, device_fingerprint, normalize_user_code
 
 __all__ = [
     "JWKSManager",
@@ -21,4 +24,9 @@ __all__ = [
     "SigningKey",
     "WebBotAuth",
     "sign_request",
+    "DeviceAuth",
+    "DeviceIdentity",
+    "device_fingerprint",
+    "normalize_user_code",
+    "sign_device_request",
 ]

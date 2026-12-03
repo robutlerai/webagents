@@ -1,7 +1,8 @@
 # Changelog
 
-Both packages are versioned independently (see [RELEASE.md](RELEASE.md)), so
-every entry is tagged **[py]**, **[ts]** or **[both]**.
+The packages are versioned independently (see [RELEASE.md](RELEASE.md)), so
+every entry is tagged **[py]**, **[ts]**, **[both]** (Python and TypeScript)
+or **[rs]** (the Rust crates).
 
 Entries describe each change in terms of what a developer has to edit, because
 most of them are breaking.
@@ -10,20 +11,249 @@ most of them are breaking.
 
 ### Added
 
-- **Homebrew** [ts]. `brew install robutlerai/tap/webagents` installs the
-  `webagents` and `robutler` commands from the npm package, on Homebrew's own
-  Node 24, so the machine needs no Node of its own.
-  `brew install robutlerai/tap/robutler` installs the same two commands under
-  the other name. The tap follows each TypeScript release.
 - **Nano (XNO) as a chain seller** [py]. `x402.chain.network: nano:mainnet`
   offers the `exact` scheme in XNO, verified from a Nano node you name
   (`payments/x402_nano.py`), each payment bound to its request and settled
   once across restarts. Nothing changes for an agent that does not set it.
 
+### Changed
+
+- **A `--json` failure also prints one line on stderr** [both].
+  Stdout still carries exactly one document, `{"ok": false, "error": {...}}`.
+  Stderr now also gets `Error: <message> <fix>`, so a pipe such as
+  `robutler app status --json | grep '"id"'` can no longer hide a failure like
+  `not_signed_in`. A script that reads stdout needs no change. A test that
+  parses a mixed stdout+stderr capture of a failing `--json` run must read
+  stdout alone.
+
 ### Fixed
 
 - **Chain amounts with 30 decimals** [py]. `credits_to_asset_units` no longer
   rounds an amount past 28 significant digits.
+
+## python 0.3.12, typescript 0.3.14 (2026-12-01)
+
+### Fixed
+
+- **The sign-in is one store in every environment, and nothing waits on a keystore** [both].
+  On Linux the keystore a keyring library reaches depends on the environment.
+  It is the Secret Service when a D-Bus session answers, and the kernel
+  keyring (or nothing) when none does. So `login` in one shell could report
+  "saved in the system keychain" while the next command said "not signed in".
+  A locked Secret Service also made the save wait forever. On Linux the CLI
+  sign-in is now always kept in the owner-only file (`~/.webagents/secrets/cli.json`,
+  0600 in a 0700 folder). That file is the same in every shell, over SSH, under
+  cron and in a container. A sign-in an earlier version saved in a keystore is
+  read from there once and moved into the file. `logout` removes both. On
+  macOS and Windows the keychain is still used, but every call gives up after
+  5 seconds and falls back to the owner-only file. The sign-in counts as saved
+  in the keychain only once the keychain gives it back. After any fallback,
+  reads look in the file first, so the value written last is the value read.
+  In TypeScript a keystore write runs in a child process that is killed at
+  the deadline, because a stuck write also blocks `process.exit`. `login`
+  prints "Signed in as @name" before it saves, and then says where the sign-in
+  is kept. Secrets other than the sign-in (`SecretStore`) get the same
+  deadline, read-back and fallback order. Nothing to change in your code.
+- **`robutler app` names the portal a folder is bound to** [ts]. A folder
+  bound to an app on one portal, run while signed in to another, said "This
+  folder is not bound to an app". It now says which portal it is bound to and
+  which one you are signed in to, and gives the `robutler login --url` line
+  that reaches the bound app.
+- **The test suites never touch your real `~/.webagents`** [both]. Both
+  suites point HOME at a throwaway folder for the whole run. A guard test
+  fails if that stops being true.
+- **The PATH note no longer appears when `robutler` is reachable** [ts]. It
+  checked only whether npm's global bin folder was on PATH, so a `robutler`
+  reached through a link in another PATH folder (such as `~/.local/bin`) was
+  reported as "command not found". It now searches PATH for the command, as
+  `command -v` does. If the first match is a different `robutler` than the
+  one npm installed, `doctor` warns and names it.
+
+## 0.3.11 (2026-12-01)
+
+### Added
+
+- **`robutler` says when npm's global bin folder is not on PATH** [ts]. Some
+  ways of installing Node leave that folder off PATH, so `robutler` was
+  "command not found" right after `npm install -g robutler`. `robutler doctor`
+  (and `webagents doctor`) now has a `command` line saying whether the folder
+  is on PATH, with the line that adds it for bash, zsh or fish; through
+  `npx robutler@latest doctor` it asks `npm prefix -g`. Run by its full path
+  from such an install, `robutler` says so once on stderr, only at a
+  terminal and never on CI. No install script: npm 11 warns about every one
+  in a global install. The install pages and the `robutler` README have a
+  "command not found" section.
+- **`robutler doctor`** [both]. Passed to the main CLI, like `login` and
+  `whoami`, and listed in `robutler --help`.
+- **`webagents lib add` takes the other sources and the admin choices** [py].
+  `pypi:<package>==<version>`, `gh:<owner>/<repo>@<commit>` and
+  `hf:<org>/<repo>@<revision>`, `--from widget.json` collecting every such
+  pin, and `--only`, `--suffix`, `--licence-file`, `--licence-accepted`,
+  `--wheel` and `--pdk` for a platform admin, as the TypeScript CLI took them
+  in 0.3.12: the same request, the same words, and the full release root and
+  served path in the line it prints.
+- **`robutler agent login`, `logout`, `devices`** [both]. Sign a device in as
+  one of your agents. The device makes a new Ed25519 key, shows a short code
+  and the key's fingerprint, and waits; the agent's owner allows it in a
+  browser. The key is kept in the OS keystore (or an owner-only file) under
+  `agent-device:<portal host>:<agent id>`, and `~/.robutler/agents.json` lists
+  the sign-ins with nothing secret in it. `logout` signs the device out on the
+  platform and removes the key. See `docs/cli/agent-login.md`.
+- **`serve` and `connect` use a stored device sign-in** [both]. With no agent
+  token configured and no public https address to sign from,
+  `PortalConnectSkill` looks for the sign-in `robutler agent login` stored for
+  the agent and signs the socket handshake with the device's key. A token and
+  a served identity keep working as before and take precedence. New option:
+  `device`.
+- **The device form of the request signature** [both]. `signDeviceMessage`,
+  `signDeviceRequest` and `DeviceIdentity` (TypeScript), `sign_device_request`,
+  `DeviceAuth` and `DeviceIdentity` (Python): RFC 9421 signatures with no
+  `Signature-Agent` header, `keyid` the key's RFC 7638 thumbprint,
+  `content-digest` covered whenever there is a body and `authorization`
+  covered whenever one is sent. Both signers are held to the shared vectors in
+  `test-fixtures/agent-device/sign-in-vectors.json`, the same file the
+  Rust crates check.
+- **`DeviceClient`** [both]. The device sign-in calls for your own programs:
+  authorize, poll, refresh, a WebSocket ticket, sign-out, and signed requests
+  that need no token. It never follows a redirect with a signed request and
+  can take its clock from the platform (`syncClock`, `sync_clock`).
+- **`webagents login --code`** [py]. The Python CLI signs in from a machine
+  with no browser the way the TypeScript one has since 0.3.11: it prints a
+  link, the person approves it in any signed-in browser and types the
+  one-time code it shows. The two CLIs take the same options again.
+- **An optional QR code** [both]. `robutler agent login` draws a QR code of
+  the address in a terminal when the optional package is present:
+  `qrcode-terminal` 0.12.0 (Apache-2.0, an optional dependency) in TypeScript,
+  `segno` 1.6.6 (BSD-3-Clause, the new `qr` extra) in Python. Without it the
+  address is printed.
+
+### Deprecated
+
+- **`webagents login --token <key>`** [both]. Exchanging an API key for a
+  sign-in is deprecated in favour of `robutler login` (your own sign-in) and
+  `robutler agent login <agent>` (an agent on a device). A platform that has
+  retired the exchange answers 403 `key_exchange_retired`; the command now
+  prints that answer's own sentence and exits 1.
+
+### Fixed
+
+- **A locked system keyring no longer loses a sign-in** [both]. When the OS
+  keystore is present but refuses a write (on Linux, a locked Secret Service
+  whose unlock prompt was dismissed or cannot be shown, as in an SSH session),
+  `robutler login` and every other secret write store the value in the
+  owner-only fallback file instead, with a warning that names the reason.
+  Before, the command stopped with an uncaught error after the browser
+  approval. Reads now find a fallback-file copy whenever the keystore has no
+  item or cannot be read; `delete` already swept both.
+- **`robutler app secrets` and `logs` name a missing function** [ts]. For a
+  function the app's agent does not declare, `secrets list` and `logs` say so
+  instead of "does not offer listing secret names" and "No runs yet.".
+  `secrets unset` says when the name was not set, on a platform that reports
+  it.
+- **`robutler app create` fills an empty folder** [ts]. The new app's starter
+  files are copied into the folder when it holds no files of its own, so the
+  first push edits them. Existing files are never overwritten.
+- **`robutler app push` keeps what `widget.json` names** [ts]. A push that would
+  delete a file the folder's own `widget.json` still names (a function's code,
+  the entry page) stops before anything is sent and says which file.
+  `--keep-extra` still pushes without removing anything.
+- **The public link of a release** [ts]. `app status` and `app release` print
+  the address anyone can open the current release at, when the platform
+  reports one.
+- **`app release --dry-run --json` says whether it would go out at once** [ts].
+  The preview keeps the platform's `direct` and `reason`, and says them in
+  words without `--json`.
+
+## rust 0.2.0 (2026-11-28)
+
+The first release of the Rust crates from this repository.
+
+### Added
+
+- **Rust crates** [rs]. `rust/` holds two crates, `webagents` and
+  `robutler`, for agents that run on or next to hardware. Register specs with
+  units, ranges and safety rules become typed tools a model can call, checked
+  by a `no_std`, heap-free engine before any write reaches the bus; a host
+  gateway puts serial, CAN, I2C and SPI parts on the agent network over UAMP
+  (Unified Agent Messaging Protocol); and a device can sign in as an agent
+  with its own Ed25519 key. The sign-in and signed tool description vectors
+  are shared by every SDK under `test-fixtures/agent-device/`. Released with
+  `rust-v*` tags (see [RELEASE.md](RELEASE.md)).
+- **`robutler-device`** [rs]. `cargo install robutler` installs the
+  `robutler-device` command (register specs, the gateway, simulated parts,
+  device sign-in). It has its own name so that it never shadows the `robutler`
+  command of the npm and PyPI packages.
+- **Register spec schema `webagents.regspec/1`** [rs]. A spec that still says
+  `reda.regspec/1` loads exactly the same, and `robutler-device` and the
+  gateway print a note asking for the file to be updated. That old id is read
+  until the next minor release.
+
+## 0.3.12 (2026-12-01)
+
+### Added
+
+- **`robutler lib add <package>@<version>`** [ts]. Adds a package version as a
+  library on Robutler, so apps can pin it in `widget.json`. Sources: npm
+  (`name@version`), PyPI (`pypi:name==version`), GitHub (`gh:owner/repo@<full commit>`)
+  and Hugging Face (`hf:owner/repo@<full revision>`). Adding a version that is already
+  there prints its release and exits 0.
+- **`robutler lib create | link | push | release | transfer`** [ts]. A library
+  you own: create it, link its repository, push and release a version tag, and
+  transfer it to another account.
+- **`robutler package release | link | transfer`** [ts]. The same commands over
+  apps and libraries alike.
+- **`robutler agent login | logout | devices`** [ts]. Signs a device in as one
+  of your agents, lists its devices and signs one out.
+
+### Changed
+
+- **`robutler app push`** [ts]. Adds the library versions that `widget.json`
+  pins before it pushes; `--no-libs` skips that step.
+- **`robutler login`** [ts]. Says where the sign-in was saved in one plain line.
+
+## 0.3.11 (2026-11-27)
+
+### Added
+
+- **`robutler login --code`** [ts]. Signs in from a machine with no browser.
+  The command prints a link; open it in any browser where you are signed in to
+  Robutler, approve, and type the one-time code it shows into the terminal. The
+  code works once, for 10 minutes, and only together with the secret your
+  terminal holds. It gives the ordinary command-line access (a key you can
+  revoke in Settings, Developer), never a broader one.
+
+### Changed
+
+- **`robutler app push`** [ts]. After the push commit, the app's name and
+  description follow `name` and `description` in its `widget.json`, and the
+  command prints `name: <old> -> <new>` when the name changes. A portal that
+  does not offer this leaves the push as it was.
+
+## 0.3.9 (2026-11-25)
+
+### Added
+
+- **Homebrew** [ts]. `brew install robutlerai/tap/webagents` installs the
+  `webagents` and `robutler` commands from the npm package, on Homebrew's own
+  Node 24, so the machine needs no Node of its own.
+  `brew install robutlerai/tap/robutler` installs the same two commands under
+  the other name. The tap follows each TypeScript release.
+- **`robutler app`** [ts]. The `robutler` command manages your apps on
+  Robutler: `app create`, `use`, `link`, `push`, `status`, `release`,
+  `hooks`, `secrets`, `logs` and `token`. A release shows what it changes in
+  what the app may reach and needs `--accept-security <hash>` to widen it; a
+  secret's value is read from standard input only; a release token is written
+  to standard output once. See `docs/cli/apps.md`.
+- **`robutler login`, `logout`, `whoami`, `--version`** [both]. The
+  `robutler` command takes the sign-in commands and `-V`/`--version` under its
+  own name. In the Python package `robutler app` names the Node package.
+- **The `robutler` packages** [both]. `npm install -g robutler` and
+  `pip install robutler` install the `robutler` command. Each depends on
+  exactly the webagents version with its own number and holds no code;
+  `packages/robutler-npm`, `packages/robutler-py`, and
+  `scripts/thin-packages.mjs` keeps them in step.
+- **`webagents/cli/robutler`** [ts]. A new export: importing it runs the
+  `robutler` command.
 
 ## 0.3.9 (2026-10-02)
 

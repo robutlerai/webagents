@@ -63,6 +63,7 @@
 
 import {
   KeychainAccess,
+  KeychainDialogBlocked,
   NO_DEFAULT_KEYCHAIN,
   defaultKeychainAvailable,
   legacyServiceName,
@@ -234,6 +235,15 @@ let keyringProbe: Promise<{ mod: KeyringModule | null; reason: string }> | null 
  */
 let realKeyring: KeyringModule | null = null;
 
+/**
+ * For tests: the keyring module every store opened from now on gets (a fake that hangs, say), or `undefined` to load
+ * the real one again. A fake is never treated as the macOS keychain.
+ */
+export function setKeyringForTests(mod: KeyringModule | null | undefined, reason = 'set for a test'): void {
+  realKeyring = null;
+  keyringProbe = mod === undefined ? null : Promise.resolve({ mod, reason: mod ? '' : reason });
+}
+
 function loadKeyring(): Promise<{ mod: KeyringModule | null; reason: string }> {
   if (keyringProbe) return keyringProbe;
   keyringProbe = (async () => {
@@ -342,6 +352,14 @@ export class SecretStore implements SecretStoreLike {
   }
 
   /** Where a value would go right now, and why. */
+  /** The last write that a present keystore refused, so it went to the file: which name, why, where. Never the value. */
+  private writeFallback: { name: string; reason: string; path: string } | null = null;
+
+  /** See `writeFallback`. For a quiet caller that reports the fallback itself (`webagents login`). */
+  lastWriteFallback(): { name: string; reason: string; path: string } | null {
+    return this.writeFallback;
+  }
+
   status(): SecretBackendStatus {
     if (this.keyring) {
       return { backend: 'keystore', keystore: true, namespace: this.namespace, service: serviceKey(this.namespace) };
@@ -425,16 +443,23 @@ export class SecretStore implements SecretStoreLike {
   async get(name: string): Promise<string | null> {
     assertValidName(name);
     if (this.access) {
+      // The last write went to the file (refused, did not answer, or not read back): the file has the value written
+      // last, so it answers first and an older keystore copy cannot.
+      if (await this.access.fileWins()) {
+        const map = await this.readFileMap();
+        if (Object.prototype.hasOwnProperty.call(map, name)) return map[name];
+      }
       const { value, outcome } = await this.access.get(name);
       // Copied from the old shared name just now: list it as this SDK's own.
       if (outcome === 'adopted') await this.noteIndex(name, true);
-      if (outcome === 'blocked') {
-        const map = await this.readFileMap();
-        if (Object.prototype.hasOwnProperty.call(map, name)) return map[name];
-        await this.access.reportBlocked(name);
-        return null;
-      }
-      return value;
+      if (value !== null) return value;
+      // Not in the keystore, or the keystore could not be read: a copy in the
+      // fallback file stands in. It is there when the keystore refused a write
+      // (see `set`), or was written before this machine had a keystore.
+      const map = await this.readFileMap();
+      if (Object.prototype.hasOwnProperty.call(map, name)) return map[name];
+      if (outcome === 'blocked') await this.access.reportBlocked(name);
+      return null;
     }
     this.warnIfFallback();
     const map = await this.readFileMap();
@@ -450,7 +475,50 @@ export class SecretStore implements SecretStoreLike {
     if (this.access) {
       // Throws `KeychainDialogBlocked` (the one sentence) when replacing the
       // item needs macOS to ask and nobody can answer.
-      await this.access.set(name, value);
+      this.writeFallback = null;
+      try {
+        await this.access.set(name, value);
+        // Said to be in the keystore only once the keystore gives it back.
+        if (!(await this.access.verify(name, value))) throw new Error('it did not give the value back after saving it');
+      } catch (error) {
+        if (error instanceof KeychainDialogBlocked) throw error;
+        // A keystore that is present but refuses the write: a locked Linux
+        // Secret Service whose unlock prompt was dismissed or cannot be shown
+        // (an SSH session, a headless desktop), a D-Bus error. The value is
+        // written to the 0600 fallback file instead, with the reason, so a
+        // sign-in the person just approved is not lost to an uncaught error.
+        // `get` reads that copy back; `delete` sweeps both backends.
+        //
+        // QUIET IS HONOURED HERE TOO (2026-11-30). This warning used to print
+        // even under `quiet`, so `webagents login` on a headless Linux box
+        // printed a multi-line "refused ... PLAINTEXT ... Caused by" block
+        // before "Authenticated as", and a sign-in that WORKED read like a
+        // failure. A quiet caller now reads the reason from
+        // `lastWriteFallback()` and says it in its own words; a store that is
+        // not quiet still warns at the write, as before.
+        const full = error instanceof Error ? error.message : String(error);
+        const reason = full.split('\n')[0].trim() || full;
+        this.writeFallback = { name, reason, path: this.filePath };
+        if (!this.quiet) {
+          console.warn(
+            `[webagents] the OS keystore refused to store secret "${name}" (${reason}); ` +
+              `wrote it as PLAINTEXT to ${this.filePath} instead`,
+          );
+        }
+        const map = await this.readFileMap();
+        map[name] = value;
+        await this.writeFileMap(map);
+        await this.noteIndex(name, true);
+        await this.access.markFallback(reason);
+        return 'file';
+      }
+      // The keystore has it now: an older copy in the file must not outlive it, and reads go to the keystore again.
+      const map = await this.readFileMap();
+      if (Object.prototype.hasOwnProperty.call(map, name)) {
+        delete map[name];
+        await this.writeFileMap(map);
+      }
+      await this.access.clearFallback();
       // THE INDEX IS MAINTAINED HERE, not by the caller (2026-09-24), matching
       // `python/webagents/agents/skills/local/secrets/store.py`. `noteIndex`
       // was public and each caller had to remember it: `SecretsSkill` did, and

@@ -52,6 +52,17 @@ def emit(data: Dict[str, Any]) -> None:
     print(json.dumps({"ok": True, "data": data}, indent=2, default=str))
 
 
+def json_failure_line(message: str, fix: str = "") -> str:
+    """The one human line a `--json` failure ALSO writes to stderr (2026-12-02).
+
+    The twin of TypeScript's `jsonFailureLine`. A pipe can swallow the stdout
+    envelope whole (`robutler app status --json | grep -m1 '"id"'` while signed
+    out showed nothing at all), so the failure is said on stderr too. Stdout
+    still carries exactly one document.
+    """
+    return " ".join(f"Error: {message}{(' ' + fix) if fix else ''}".split())
+
+
 def fail(
     code: str,
     message: str,
@@ -68,6 +79,8 @@ def fail(
     if fix:
         payload["error"]["fix"] = fix
     print(json.dumps(payload, indent=2))
+    # Plain write, not rich: a message with [brackets] must not be read as markup.
+    sys.stderr.write(json_failure_line(message, fix) + "\n")
     raise typer.Exit(exit_code)
 
 

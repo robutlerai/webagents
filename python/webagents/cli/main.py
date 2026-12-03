@@ -48,7 +48,7 @@ from .help_format import CommanderCommand, commander_group
 #: The TypeScript CLI's command order (`program.command(...)` in index.ts), which
 #: `webagents -h` lists them in; `test_cli_parity.py` holds the two together.
 COMMAND_ORDER = (
-    "chat", "connect", "serve", "daemon", "mcp", "cron", "conversations", "acp", "login", "logout", "whoami", "budget", "link", "unlink",
+    "chat", "connect", "serve", "daemon", "mcp", "cron", "conversations", "acp", "login", "logout", "whoami", "budget", "files", "project", "lib", "link", "unlink",
     "doctor", "models", "skills", "templates", "config", "init", "publish", "secrets", "sandbox",
 )
 
@@ -63,7 +63,7 @@ HELP_GROUPS = (
     ("Chat:", ("chat",)),
     ("Build:", ("init", "skills", "mcp", "cron", "doctor")),
     ("Run:", ("serve", "daemon", "acp")),
-    ("Robutler:", ("login", "logout", "whoami", "publish", "link", "unlink", "budget")),
+    ("Robutler:", ("login", "logout", "whoami", "publish", "link", "unlink", "budget", "files", "project", "lib")),
     ("This machine:", ("conversations", "secrets", "models", "sandbox", "config", "help")),
 )
 
@@ -73,7 +73,7 @@ app = typer.Typer(
     no_args_is_help=False,
     add_completion=False,
     context_settings={"help_option_names": ["-h", "--help"]},
-    cls=commander_group(COMMAND_ORDER, default="chat", optional_values={"-r": "--resume", "--resume": "--resume"}, help_groups=HELP_GROUPS),
+    cls=commander_group(COMMAND_ORDER, default="chat", optional_values={"-r": "--resume", "--resume": "--resume"}, help_groups=HELP_GROUPS, aliases={"cas": "files"}),
 )
 app.add_typer(config.app, name="config", help="Settings: get, set, unset, validate, path")
 app.add_typer(secrets.app, name="secrets", help="Keys and secrets this CLI keeps on this machine")
@@ -462,11 +462,12 @@ def acp(
 def login(
     url: Optional[str] = typer.Option(None, "-u", "--url", metavar="<url>", help="Portal URL (default: platform.url, or ROBUTLER_API_URL)"),
     token: Optional[str] = typer.Option(None, "-t", "--token", metavar="<token>", help="API key to sign in with, instead of the browser"),
+    code: bool = typer.Option(False, "--code", help="Sign in from a machine without a browser: open a link anywhere and type the code it shows"),
 ) -> None:
     """Sign in to Robutler"""
     from .account import login_command
 
-    raise typer.Exit(login_command(url, token))
+    raise typer.Exit(login_command(url, token, code=code))
 
 
 @app.command("logout", cls=CommanderCommand)
@@ -523,6 +524,203 @@ def budget(ctx: typer.Context, token_id: str = typer.Argument(..., help="A payme
     for line in result.lines:
         print(line)
     print(result.totals)
+
+
+@app.command("files", cls=CommanderCommand)
+def files(
+    ctx: typer.Context,
+    command: str = typer.Argument(..., help="ls, stat, cat, get, put, rm, mv, cp, mkdir, log, diff, restore, mounts, mount, unmount, update, projects, project, search, share, unshare, shares, trash, untrash, open"),
+    args: Optional[List[str]] = typer.Argument(None, help="A <project>[:<path>] target or a file id, then what the command takes"),
+    output: Optional[str] = typer.Option(None, "-o", "--output", metavar="<file>", help="get, cat: write the bytes to this file"),
+    message: Optional[str] = typer.Option(None, "-m", "--message", metavar="<text>", help="put, rm, mv, cp, mkdir, restore: the commit message"),
+    count: Optional[str] = typer.Option(None, "-n", "--count", metavar="<n>", help="log: how many versions (default 20)"),
+    with_: Optional[str] = typer.Option(None, "--with", metavar="<who>", help="share, unshare: @name or an account id"),
+    role: Optional[str] = typer.Option(None, "--role", metavar="<role>", help="share: viewer or editor (default viewer)"),
+    public: bool = typer.Option(False, "--public", help="share: anyone with the link can view; unshare: turn the link off"),
+    listed: bool = typer.Option(False, "--listed", help="share --public: also public, not only by link"),
+    shared: bool = typer.Option(False, "--shared", help="projects: include projects shared with you"),
+    parent: Optional[str] = typer.Option(None, "--parent", metavar="<id>", help="project create: the folder to make it in"),
+    pdk: Optional[str] = typer.Option(None, "--pdk", metavar="<pkg>", help="mount: a published PDK, as <pkg> or <pkg>@<version>"),
+    root: Optional[str] = typer.Option(None, "--root", metavar="<sha>", help="mount, update: the root to pin"),
+) -> None:
+    """Your files on Robutler: ls, stat, get, put, rm, mv, cp, mkdir, log, diff, restore, share, trash, search, projects"""
+    import asyncio
+
+    from ..casfs import CasError, CasFs, DirChunkCache
+    from .cas_command import run_cas
+    from .config_store import resolve_platform_url
+    from .credentials import get_token
+    from .output import emit, fail
+
+    json_out = _json_enabled(ctx)
+    base_url, _ = resolve_platform_url()
+    fs = CasFs.platform(base_url, get_token(), cache=DirChunkCache())
+
+    def out(line: str) -> None:
+        if not json_out:
+            print(line)
+
+    sink = open(output, "wb") if output and command == "cat" else None
+
+    def write(data: bytes) -> None:
+        if sink is not None:
+            sink.write(data)
+        elif not json_out:
+            sys.stdout.buffer.write(data)
+
+    try:
+        result = asyncio.run(run_cas(fs, command, list(args or []), root, pdk, out, write))
+    except CasError as e:
+        if sink is not None:
+            sink.close()
+        if json_out:
+            fail(e.code, str(e))
+        print(str(e), file=sys.stderr)
+        raise typer.Exit(1)
+    if sink is not None:
+        sink.close()
+    if json_out:
+        emit({"result": result})
+
+
+# `project` (2026-12-01; `fork` 2026-12-02): publishing your own projects (create, push, release, visibility, handle,
+# show) and remixing a published one (fork) live in the
+# TypeScript CLI (npm package webagents). Declared here with its exact words, so the two CLIs still take the same commands
+# (tests/cli/test_cli_parity.py), and answered by name, like `lib create|link|transfer|push|release`: a refusal that says
+# where the command is, never a silent no-op.
+@app.command("project", cls=CommanderCommand)
+def project(
+    ctx: typer.Context,
+    command: str = typer.Argument(..., help="create, push, release, visibility, handle, show, fork"),
+    args: Optional[List[str]] = typer.Argument(None, help="What the command takes: a name, a folder, a level, a handle, or <id|@owner/slug>"),
+    project_ref: Optional[str] = typer.Option(None, "--project", metavar="<ref>", help="push, release, visibility, handle: the project, as an id or @me/<handle>"),
+    handle: Optional[str] = typer.Option(None, "--handle", metavar="<slug>", help="create: also name it @you/<slug>"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="push: say what would change and send nothing"),
+    message: Optional[str] = typer.Option(None, "-m", "--message", metavar="<text>", help="push: the version's message"),
+    note: Optional[str] = typer.Option(None, "--note", metavar="<text>", help="release: the release's note"),
+    yes: bool = typer.Option(False, "--yes", help="visibility: do not ask (needed without a terminal for public and unlisted)"),
+    name: Optional[str] = typer.Option(None, "--name", metavar="<name>", help="fork: the name of your new project"),
+) -> None:
+    """Publish your own projects: create, push, release, visibility, handle, show, fork"""
+    from .output import fail
+
+    message_text = f"`project {command}` is in the TypeScript CLI (npm package webagents)"
+    if _json_enabled(ctx):
+        fail("Project:NotInPython", message_text)
+    print(message_text, file=sys.stderr)
+    raise typer.Exit(1)
+
+
+lib_app = typer.Typer(help="Libraries apps can pin: add third-party libraries; create, link, release and transfer a library", no_args_is_help=True, cls=commander_group())
+app.add_typer(lib_app, name="lib")
+
+
+@lib_app.command("add", cls=CommanderCommand)
+def lib_add(
+    ctx: typer.Context,
+    specs: Optional[List[str]] = typer.Argument(None, help="<package>@<exact version>, pypi:<package>==<version>, gh:<owner>/<repo>@<commit> or hf:<org>/<repo>@<revision>"),
+    from_file: Optional[str] = typer.Option(None, "--from", metavar="<file>", help="Add every npm:, gh:, pypi: and hf: pin in this widget.json"),
+    integrity: Optional[str] = typer.Option(None, "--integrity", metavar="<sha512>", help="The sha512 from a lockfile, as a second check (one npm package only)"),
+    only: Optional[str] = typer.Option(None, "--only", metavar="<list>", help="Platform admins: the files to take, as path prefixes separated by commas (npm, gh:, hf:)"),
+    suffix: Optional[str] = typer.Option(None, "--suffix", metavar="<list>", help="Platform admins: keep only files ending in one of these, separated by commas (gh:)"),
+    licence_file: Optional[str] = typer.Option(None, "--licence-file", metavar="<path>", help="Platform admins: where the licence text is in the repository (gh:)"),
+    licence_accepted: Optional[str] = typer.Option(None, "--licence-accepted", metavar="<name>", help="Platform admins: a licence outside the allowlist that you read and accepted; the release records it"),
+    wheel: Optional[str] = typer.Option(None, "--wheel", metavar="<file>", help="Platform admins: the wheel to take, by file name (pypi:)"),
+    pdk: Optional[str] = typer.Option(None, "--pdk", metavar="<name>", help="Platform admins: release the commit as the PDK pdk/<name> (gh:)"),
+) -> None:
+    """Add third-party libraries (npm, pypi:, gh:, hf:; exact versions and full commits), or every such pin of an app with --from widget.json"""
+    from .config_store import resolve_platform_url
+    from .credentials import get_token
+    from .lib_command import LibAddChoices, LibAddIo, run_lib_add, split_list, urllib_post
+    from .output import emit, fail
+
+    json_out = _json_enabled(ctx)
+    base_url, _ = resolve_platform_url()
+
+    def out(line: str) -> None:
+        if not json_out:
+            print(line)
+
+    def err(line: str) -> None:
+        if not json_out:
+            print(line, file=sys.stderr)
+
+    io = LibAddIo(out=out, err=err, read_file=lambda p: Path(p).read_text(encoding="utf-8"))
+    choices = LibAddChoices(only=split_list(only), suffix=split_list(suffix), licence_file=licence_file, licence_accepted=licence_accepted, wheel=wheel, pdk=pdk)
+    ok = run_lib_add(urllib_post, base_url, get_token(), list(specs or []), from_file, integrity, io, choices)
+    if json_out:
+        if not ok:
+            fail("lib_add_refused", "; ".join(f"{r.spec}: {r.message or r.error}" for r in io.results if not r.ok) or "nothing was added")
+        emit({"results": [r.as_json() for r in io.results]})
+        return
+    if not ok:
+        raise typer.Exit(1)
+
+
+# `lib create|link|transfer|push|release` (2026-12-01): declared with the TypeScript CLI's exact words, so the two CLIs
+# still take the same commands (tests/cli/test_cli_parity.py), and answered here by name: the library owner and
+# release flows (browser consent, the tag reads) live in the TypeScript CLI only. The same shape as `files` subcommands
+# this CLI does not carry (`Files:NotInPython`): a refusal that says where the command is, never a silent no-op.
+def _lib_not_in_python(ctx: typer.Context, command: str) -> None:
+    from .output import fail
+
+    message = f"`lib {command}` is in the TypeScript CLI (npm package webagents); this CLI has lib add"
+    if _json_enabled(ctx):
+        fail("Lib:NotInPython", message)
+    print(message, file=sys.stderr)
+    raise typer.Exit(1)
+
+
+@lib_app.command("create", cls=CommanderCommand)
+def lib_create(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help='Lower case letters, digits and "-", for example my-lib'),
+) -> None:
+    """Create a library you own (it has no release until you release a tag of its repository)"""
+    _lib_not_in_python(ctx, "create")
+
+
+@lib_app.command("link", cls=CommanderCommand)
+def lib_link(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="The library"),
+    repo: str = typer.Argument(..., help="owner/name on GitHub"),
+    path: Optional[str] = typer.Option(None, "--path", metavar="<dir>", help="The folder of the repository that holds the library"),
+) -> None:
+    """Connect a library you own to its GitHub repository (finished in your browser)"""
+    _lib_not_in_python(ctx, "link")
+
+
+@lib_app.command("transfer", cls=CommanderCommand)
+def lib_transfer(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="The library"),
+    user: str = typer.Argument(..., help="@username of the new owner"),
+) -> None:
+    """Hand a library you own to another person"""
+    _lib_not_in_python(ctx, "transfer")
+
+
+@lib_app.command("push", cls=CommanderCommand)
+def lib_push(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="The library, for example shared"),
+    ref: Optional[str] = typer.Option(None, "--ref", metavar="<tag>", help="The version tag, for example v1.2.0"),
+) -> None:
+    """Read a tag of a platform library's repository as a release would, and show what it holds (writes nothing)"""
+    _lib_not_in_python(ctx, "push")
+
+
+@lib_app.command("release", cls=CommanderCommand)
+def lib_release(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="The library, for example shared"),
+    ref: Optional[str] = typer.Option(None, "--ref", metavar="<tag>", help="The version tag, for example v1.2.0"),
+    expect_commit: Optional[str] = typer.Option(None, "--expect-commit", metavar="<sha>", help="The commit `lib push` showed; the release is refused if the tag names another"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be released and stop"),
+) -> None:
+    """Release a tag of a library's repository as the library's next release (its owner, or a platform admin)"""
+    _lib_not_in_python(ctx, "release")
 
 
 @app.command("link", cls=CommanderCommand)

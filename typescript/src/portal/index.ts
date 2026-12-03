@@ -16,6 +16,8 @@ export {
   checkAgentToken,
   checkPortalCredential,
   signPortalUpgrade,
+  signPortalUpgradeAsDevice,
+  findDeviceCredential,
   resolvePortalWsUrl,
   sanitizeMessages,
   PortalCredentialError,
@@ -24,5 +26,29 @@ export {
   type PortalTurn,
   type PortalBridgeOptions,
   type PortalCredential,
+  type DeviceCredential,
   type TerminalRouterLike,
 } from './connect';
+
+// Agent sign-in by device authorization (`robutler agent login`): the client
+// and the store a signed-in device keeps its key in.
+export {
+  DeviceClient,
+  DeviceApiError,
+  DeviceTokenSource,
+  DEVICE_GRANT_TYPE,
+  type DeviceAuthorization,
+  type DeviceToken,
+  type DeviceInfo,
+  type DeviceClientOptions,
+  type SignedFetchInit,
+} from './device-login';
+export {
+  DeviceStore,
+  loadDeviceSignIn,
+  deviceKeyName,
+  storedKeyName,
+  portalHost,
+  type DeviceSignIn,
+  type DeviceStoreOptions,
+} from './device-store';

@@ -37,7 +37,8 @@ import type { IAgent } from '../core/types';
 import { channelIdentityOf } from '../access/caller';
 import type { Message } from '../uamp/types';
 import { createExtensionMessage } from '../uamp/events';
-import { assertSignableAgentUrl, signMessage, type SigningIdentity } from '../crypto/http-signature';
+import { assertSignableAgentUrl, signDeviceMessage, signMessage, type SigningIdentity } from '../crypto/http-signature';
+import type { HeldKey } from '../crypto/identity';
 import type { ArtifactRelay } from '../artifacts/relay';
 import { resolveAgentCredential } from '../server/agent-credential';
 
@@ -63,6 +64,15 @@ export interface PortalBridgeOptions {
    * `serve()` nothing needs setting.
    */
   identity?: SigningIdentity;
+  /**
+   * A device sign-in (`robutler agent login`): the device's key and the
+   * agent's platform name. It signs the handshake in the device form (no
+   * `Signature-Agent`; the platform already holds the key), so the agent
+   * needs neither a token nor a public URL. Used when no token is configured
+   * and the identity cannot sign. Left unset, the bridge looks for a stored
+   * sign-in for this agent on this portal by itself.
+   */
+  device?: DeviceCredential;
   /** Ping interval seconds (default 55). */
   pingIntervalS?: number;
   /** Abort to disconnect and resolve `runPortalBridge()`. */
@@ -256,12 +266,51 @@ const NO_CREDENTIAL_MESSAGE =
   'No portal credential for this agent. Either serve it through serve() at a public https URL ' +
   '(set publicUrl / WEBAGENTS_PUBLIC_URL), so its signing identity opens the socket and no token is ' +
   "needed; or run `webagents publish` in the agent's directory, which stores the agent's key where " +
-  'this bridge finds it; or set WEBAGENTS_AGENT_TOKEN to a per-agent key.';
+  'this bridge finds it; or set WEBAGENTS_AGENT_TOKEN to a per-agent key; or, on a device with no ' +
+  'public URL, sign in once with `robutler agent login <agent>`.';
 
-/** What a bridge may present: a per-agent token, an identity that signs, or both (the token wins). */
+/** A device sign-in as the bridge uses it: the key that signs, and the agent's name on the platform. */
+export interface DeviceCredential {
+  key: HeldKey;
+  /** The agent's platform username, as the sign-in recorded it. */
+  username?: string;
+}
+
+/**
+ * What a bridge may present: a per-agent token, an identity that signs, a
+ * device sign-in, or several. The token wins; then an identity the platform
+ * can verify; then the device sign-in.
+ */
 export interface PortalCredential {
   token?: string;
   identity?: SigningIdentity;
+  device?: DeviceCredential;
+}
+
+/** Whether the identity can sign for the platform: it has a public https agent URL. */
+function identityCanSign(identity: SigningIdentity | undefined): identity is SigningIdentity {
+  if (!identity) return false;
+  try {
+    assertSignableAgentUrl(identity.issuer);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The stored device sign-in for an agent on the portal a socket URL names,
+ * or `undefined`. Looked for only when nothing else is configured.
+ */
+export async function findDeviceCredential(agentName: string, portalWsUrl: string): Promise<DeviceCredential | undefined> {
+  try {
+    const { loadDeviceSignIn } = await import('./device-store.js');
+    const httpUrl = portalWsUrl.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:');
+    const found = await loadDeviceSignIn(agentName, httpUrl);
+    return found ? { key: found.identity, username: found.signIn.username } : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -278,6 +327,7 @@ export function checkPortalCredential(credential: PortalCredential): void {
     checkAgentToken(credential.token);
     return;
   }
+  if (credential.device && !identityCanSign(credential.identity)) return;
   if (credential.identity) {
     try {
       assertSignableAgentUrl(credential.identity.issuer);
@@ -314,6 +364,17 @@ export async function signPortalUpgrade(
   return { ...signed.headers } as Record<string, string>;
 }
 
+/**
+ * The same for a device sign-in: `GET` on the socket URL in the device form,
+ * so `Signature-Input` and `Signature` and no `Signature-Agent`. One
+ * signature per attempt, as above.
+ */
+export async function signPortalUpgradeAsDevice(key: HeldKey, wsUrl: string): Promise<Record<string, string>> {
+  const httpUrl = wsUrl.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:');
+  const signed = await signDeviceMessage(key, { method: 'GET', url: httpUrl });
+  return { ...signed.headers } as Record<string, string>;
+}
+
 interface WsLike {
   send(data: string | Uint8Array): void;
   close(): void;
@@ -338,12 +399,23 @@ export async function runPortalBridge(
   const resolved = await resolveAgentCredential(agent.name, { explicit: options.token });
   const configuredToken = resolved?.token;
   const identity = options.identity;
-  checkPortalCredential({ token: configuredToken, identity });
+  const wsUrl = resolvePortalWsUrl(options.portalUrl);
+  // A device sign-in is the last resort: looked for only when there is no
+  // token and no identity the platform could verify.
+  const device: DeviceCredential | undefined =
+    configuredToken || identityCanSign(identity) ? undefined : (options.device ?? (await findDeviceCredential(agent.name, wsUrl)));
+  checkPortalCredential({ token: configuredToken, identity, device });
   // Token first (file comment): a configured token is the credential, and
   // the identity signs only when there is none. Bound to plain values here
   // so the per-connection closure below reads one decision, not two options.
   const token: string | undefined = configuredToken || undefined;
-  const signer: SigningIdentity | undefined = token ? undefined : identity;
+  const signUpgrade: ((url: string) => Promise<Record<string, string>>) | undefined = token
+    ? undefined
+    : device
+      ? (url) => signPortalUpgradeAsDevice(device.key, url)
+      : identity
+        ? (url) => signPortalUpgrade(identity, url)
+        : undefined;
   // The name every frame uses for this agent. A per-agent key carries
   // `agent_name`, the platform username `<owner>.<name>`, while the code
   // calls the agent `<name>`; the platform resolves the key's name, so both
@@ -352,8 +424,11 @@ export async function runPortalBridge(
   // used.
   const claimedName = token ? decodeJwtClaims(token).agent_name : undefined;
   const platformAgentName =
-    typeof claimedName === 'string' && claimedName && claimedName !== agent.name ? claimedName : agent.name;
-  const wsUrl = resolvePortalWsUrl(options.portalUrl);
+    typeof claimedName === 'string' && claimedName && claimedName !== agent.name
+      ? claimedName
+      : !token && device?.username
+        ? device.username
+        : agent.name;
   const pingIntervalMs = (options.pingIntervalS ?? 55) * 1000;
   const autoReconnect = options.autoReconnect ?? true;
   const reconnectDelayMs = (options.reconnectDelayS ?? 5) * 1000;
@@ -430,9 +505,9 @@ export async function runPortalBridge(
     // logged and counted as a failed attempt, so the reconnect budget bounds
     // it instead of a silent spin.
     let headers: Record<string, string> | undefined;
-    if (signer) {
+    if (signUpgrade) {
       try {
-        headers = await signPortalUpgrade(signer, wsUrl);
+        headers = await signUpgrade(wsUrl);
       } catch (err) {
         console.error(
           `[webagents] could not sign the portal handshake: ${err instanceof Error ? err.message : String(err)}`,
@@ -467,9 +542,9 @@ export async function runPortalBridge(
         // socket dials, query included; a signature over the bare socket URL
         // does not verify for `?conn=data`.
         const dataUrl = token ? `${wsUrl}?token=${encodeURIComponent(token)}&conn=data` : `${wsUrl}?conn=data`;
-        if (signer) {
+        if (signUpgrade) {
           try {
-            dataHeaders = { ...(await signPortalUpgrade(signer, dataUrl)), ...dataHeaders };
+            dataHeaders = { ...(await signUpgrade(dataUrl)), ...dataHeaders };
           } catch (err) {
             console.error(`[webagents] could not sign the data connection: ${err instanceof Error ? err.message : String(err)}`);
             return;

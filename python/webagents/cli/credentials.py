@@ -47,6 +47,7 @@ file on a build agent either way.
 from __future__ import annotations
 
 import os
+import sys
 from typing import Any, Dict, List, Optional
 
 #: The keystore namespace. Distinct from any agent's own secrets, which are
@@ -78,7 +79,41 @@ def set_flag_token(token: Optional[str]) -> None:
     _flag_token = token or None
 
 
-def _store(profile: Optional[str] = None, quiet: bool = True):
+def sign_in_on_file(platform: Optional[str] = None) -> bool:
+    """Whether the sign-in is kept in the owner-only file on this platform.
+
+    ON LINUX IT IS, ALWAYS. Which store a keyring library reaches on Linux depends on the environment (the Secret
+    Service when a D-Bus session answers, something else or nothing when none does), so a sign-in saved in one shell
+    could be missing in the next, and a locked Secret Service made the save wait forever. One file, 0600 in a 0700
+    folder, is the same store in every shell, over SSH, under cron and in a container. A sign-in an earlier version
+    saved in a keystore is read from there once (bounded) and moved into the file. macOS and Windows keep their
+    keychains; every call there is bounded too, and a save counts only once it is read back. The TypeScript CLI
+    does the same (`signInOnFile`)."""
+    return (platform or sys.platform).startswith("linux")
+
+
+def _sign_in_store(profile: Optional[str] = None):
+    """The store the sign-in lives in: the file on Linux, else the keychain with the file as its fallback."""
+    return _store(profile, quiet=True, backend="file" if sign_in_on_file() else None)
+
+
+def _move_from_keystore(profile: Optional[str], file_store: Any) -> Optional[str]:
+    """Linux: a sign-in an earlier version saved in a keystore, moved into the file the first time it is needed.
+    Bounded like every keystore call; a keystore that does not answer or has nothing reads as absent."""
+    try:
+        keystore = _store(profile)
+        if not keystore.keystore:
+            return None
+        value = keystore.get(TOKEN_KEY)
+        if not value:
+            return None
+        file_store.set(TOKEN_KEY, value)
+        return value
+    except Exception:  # noqa: BLE001 - nothing to move
+        return None
+
+
+def _store(profile: Optional[str] = None, quiet: bool = True, backend: Optional[str] = None):
     """Open the shared secret store for the CLI namespace."""
     from ..agents.skills.local.secrets.store import open_secret_store
     from .config_store import global_dir, profile_name, scoped_namespace
@@ -93,6 +128,7 @@ def _store(profile: Optional[str] = None, quiet: bool = True):
         namespace=scoped_namespace(CLI_NAMESPACE, resolved),
         secrets_dir=secrets_dir,
         quiet=quiet,
+        backend=backend,
     )
 
 
@@ -106,7 +142,11 @@ def get_token(explicit: Optional[str] = None, profile: Optional[str] = None) -> 
     if from_env:
         return from_env
     try:
-        return _store(profile).get(TOKEN_KEY)
+        sign_in = _sign_in_store(profile)
+        value = sign_in.get(TOKEN_KEY)
+        if value or not sign_in_on_file():
+            return value
+        return _move_from_keystore(profile, sign_in)
     except Exception:
         # A missing keystore must not make the CLI unusable; the caller treats
         # None as "not logged in" and says so.
@@ -119,9 +159,32 @@ def set_token(token: str, profile: Optional[str] = None, quiet: bool = False) ->
     `quiet` for a caller that says where it went in its own words (the sign-in
     flows: "token stored in an owner-only file"), so the person does not read
     the same fact twice, once as a log warning."""
-    store = _store(profile, quiet=quiet)
-    store.set(TOKEN_KEY, token)
-    return "keystore" if store.keystore else "file"
+    global _last_token_file
+    store = _sign_in_store(profile) if sign_in_on_file() else _store(profile, quiet=quiet)
+    # What `set` returns is where the token actually landed: a keystore that is present but locked, or that did not
+    # answer, sends it to the owner-only file, and `store.keystore` alone would still say "keystore".
+    backend = store.set(TOKEN_KEY, token)
+    refused = store.last_write_fallback() if hasattr(store, "last_write_fallback") else None
+    _last_token_file = (
+        {
+            "path": (refused or {}).get("path") or str(store.status().get("path") or ""),
+            "keystore_refused": (refused or {}).get("reason"),
+            "why": "linux" if sign_in_on_file() else ("refused" if refused else "no-keychain"),
+        }
+        if backend == "file"
+        else None
+    )
+    return backend
+
+
+#: Where the last `set_token` put the token when it went to the owner-only file, and, when a keystore was present but
+#: refused the write or did not answer, why. The TypeScript `tokenFileNote`: `login` says it once, in plain words.
+_last_token_file: Optional[Dict[str, Any]] = None
+
+
+def token_file_note() -> Optional[Dict[str, Any]]:
+    """`{path, keystore_refused}` after a `set_token` that went to the file, else None."""
+    return _last_token_file
 
 
 #: Old `webagents:` items the last `clear_token` could not remove without a
@@ -139,6 +202,8 @@ def clear_token(profile: Optional[str] = None) -> bool:
 
     _left_behind.clear()
     try:
+        # The keychain-backed store, on Linux too: it removes the file copy AND any copy an earlier version left in a
+        # keystore (bounded), so signing out leaves nothing behind in either.
         store = _store(profile)
         removed = store.delete(TOKEN_KEY)
     except KeychainDialogBlocked:
@@ -173,8 +238,10 @@ def backend_status(profile: Optional[str] = None) -> Dict[str, Any]:
     only be prevented by SAYING which backend answered.
     """
     try:
-        store = _store(profile)
+        store = _sign_in_store(profile)
         status = dict(store.status())
+        if sign_in_on_file():
+            status["reason"] = "on Linux the sign-in is kept in an owner-only file, the same in every shell"
     except Exception as e:
         status = {"backend": "unavailable", "reason": str(e)}
     status["env_var_set"] = bool(os.environ.get(TOKEN_ENV_VAR))

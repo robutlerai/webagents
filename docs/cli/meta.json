@@ -9,6 +9,8 @@
     "keychain",
     "daemon",
     "deploy",
+    "apps",
+    "agent-login",
     "configuration"
   ]
 }

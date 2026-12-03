@@ -546,3 +546,67 @@ class TestDoctorLine:
         facts = kx.doctor_facts([store], kx.KeychainRecord(path), {}, mac=world.mac())
         assert facts["count"] == 0 and facts["other"] is True
         assert kx.doctor_line(facts)["detail"] == "macOS keychain: nothing stored by the Python CLI yet; the TypeScript CLI keeps its own items here"
+
+
+# ---------------------------------------------------------------------------
+# A keystore that refuses (a locked Secret Service)
+# ---------------------------------------------------------------------------
+
+LOCKED = "Couldn't access platform storage: Secret Service: unlock prompt was dismissed"
+
+
+class TestARefusingKeystore:
+    """The Linux keyring present but locked, its unlock prompt dismissed: every
+    call raises. A sign-in the person just approved must not be lost to an
+    uncaught error; the value goes to the 0600 file and is read back from it."""
+
+    class Locked:
+        def get_password(self, service, name):
+            raise RuntimeError(LOCKED)
+
+        def set_password(self, service, name, value):
+            raise RuntimeError(LOCKED)
+
+        def delete_password(self, service, name):
+            raise RuntimeError(LOCKED)
+
+    def test_a_write_lands_in_the_file_says_why_and_is_read_back(self, tmp_path, caplog):
+        file = tmp_path / "secrets" / "cli.json"
+        store = SecretStore(namespace="cli", keyring_module=self.Locked(), unavailable_reason="plain", file_path=file, quiet=True)
+        with caplog.at_level("WARNING"):
+            assert store.set("platform_token", DUMMY) == "file"
+        # Quiet: the caller (the sign-in) says it in its own words, from the reason kept here.
+        assert "unlock prompt was dismissed" in store.last_write_fallback()["reason"]
+        assert caplog.text == ""
+        loud = SecretStore(namespace="cli", keyring_module=self.Locked(), unavailable_reason="plain", file_path=file, quiet=False)
+        with caplog.at_level("WARNING"):
+            assert loud.set("platform_token", DUMMY) == "file"
+        assert "unlock prompt was dismissed" in caplog.text
+        assert DUMMY not in caplog.text
+        assert json.loads(file.read_text()) == {"platform_token": DUMMY}
+        if os.name != "nt":
+            assert stat.S_IMODE(file.stat().st_mode) == 0o600
+        assert store.get("platform_token") == DUMMY
+
+    def test_a_file_copy_stands_in_when_the_keystore_has_no_item(self, tmp_path):
+        class Plain:
+            def __init__(self):
+                self.items = {}
+
+            def get_password(self, service, name):
+                return self.items.get((service, name))
+
+            def set_password(self, service, name, value):
+                self.items[(service, name)] = value
+
+            def delete_password(self, service, name):
+                del self.items[(service, name)]
+
+        file = tmp_path / "secrets" / "cli.json"
+        file.parent.mkdir(mode=0o700, parents=True)
+        file.write_text(json.dumps({"platform_token": DUMMY}))
+        os.chmod(file, 0o600)
+        store = SecretStore(namespace="cli", keyring_module=Plain(), unavailable_reason="plain", file_path=file, quiet=True)
+        assert store.get("platform_token") == DUMMY
+        store.set("platform_token", OTHER_DUMMY)
+        assert store.get("platform_token") == OTHER_DUMMY

@@ -690,6 +690,77 @@ class KeychainDialogBlocked(RuntimeError):
 _AUTO: Any = object()
 
 
+# ---------------------------------------------------------------------------
+# A keystore that never answers (Linux, Windows)
+# ---------------------------------------------------------------------------
+
+#: How long a Linux or Windows keystore call may take before this SDK stops waiting for it.
+#:
+#: WHY. With a locked login keyring, `robutler login --code` accepted the code and then hung forever: the
+#: token save went to the Secret Service over D-Bus, the login keyring was locked, and the unlock prompt either went
+#: to a desktop nobody was looking at or had nowhere to go (SSH). Nothing came back, so nothing returned. A read
+#: blocks the same way (measured: `keyring.get_password` never returned), so `doctor` and every later command hung
+#: too. The workaround was an unreachable `DBUS_SESSION_BUS_ADDRESS`. The TypeScript twin is `KEYSTORE_STALL_MS`
+#: in `typescript/src/skills/secrets/keychain-ux.ts`.
+KEYSTORE_STALL_SECONDS = 5.0
+
+#: The marker a write that went to the fallback file leaves beside it (`<namespace>.keystore-stalled`): while it is
+#: there, reads look in that file FIRST, so the value written last is the value read, whichever store holds an older
+#: one. The next write the keystore takes, and reads back, removes it. The TypeScript SDK uses the same name.
+STALL_MARKER_FILE = "keystore-stalled"
+
+
+class KeystoreStalled(Exception):
+    """A Linux or Windows keystore call that did not answer in time. A plain error, so the store falls back to the
+    file."""
+
+    def __init__(self, seconds: float) -> None:
+        super().__init__(f"it did not answer within {seconds:g} s")
+
+
+#: Set by the first stall in this process: later calls skip the keystore at once instead of waiting again.
+_process_stall: Optional[KeystoreStalled] = None
+
+
+def keystore_stalled() -> bool:
+    """Whether a keystore call stalled in this process."""
+    return _process_stall is not None
+
+
+def reset_keystore_stall() -> None:
+    """For tests: forget this process's stall."""
+    global _process_stall
+    _process_stall = None
+
+
+def _within_stall(seconds: float, call: Callable[[], Any]) -> Any:
+    """Run a keystore call on a daemon thread and stop waiting for it after `seconds`.
+
+    The call itself cannot be cancelled (it is blocked inside D-Bus), only abandoned: a daemon thread does not keep
+    the interpreter from exiting, so the command still ends normally once it is done.
+    """
+    global _process_stall
+    if _process_stall is not None:
+        raise _process_stall
+    box: Dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            box["value"] = call()
+        except BaseException as error:  # noqa: BLE001 - handed back to the caller's thread
+            box["error"] = error
+
+    worker = threading.Thread(target=run, name="webagents-keystore", daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        _process_stall = KeystoreStalled(round(seconds, 1))
+        raise _process_stall
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
 class KeychainAccess:
     """Every keychain call a `SecretStore` makes, under this SDK's own names,
     with the old shared name copied once and the dialogs said before and
@@ -702,6 +773,7 @@ class KeychainAccess:
         secrets_dir: Any,
         mac: Any = _AUTO,
         record: Optional[KeychainRecord] = None,
+        stall_seconds: Optional[float] = None,
     ) -> None:
         self.keyring = keyring_module
         self.namespace = namespace
@@ -714,6 +786,61 @@ class KeychainAccess:
         self.left_behind: List[Dict[str, str]] = []
         #: The item and whether it was the old one, for the last read that was refused.
         self.last_blocked: Optional[Tuple[str, bool]] = None
+        # Read when the access is made, not when this module was imported, so a test can shorten it.
+        self.stall_seconds = KEYSTORE_STALL_SECONDS if stall_seconds is None else stall_seconds
+
+    # -- Linux and Windows: bounded calls --------------------------------------
+
+    @property
+    def stall_marker(self) -> Path:
+        """The marker beside the fallback file, one per namespace (see `STALL_MARKER_FILE`)."""
+        safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in self.namespace)
+        return self.secrets_dir / f"{safe}.{STALL_MARKER_FILE}"
+
+    def file_wins(self) -> bool:
+        """Whether the last write went to the fallback file, so a read must look there first."""
+        try:
+            return self.stall_marker.exists()
+        except OSError:
+            return False
+
+    def mark_fallback(self, reason: str) -> None:
+        """Called when a write went to the fallback file: refused, did not answer, or not read back."""
+        try:
+            self.secrets_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(str(self.stall_marker), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as handle:
+                handle.write(f"{_now()} {reason}\n")
+        except OSError:
+            # Without the marker a read asks the keystore first; the value is still found, in one store or the other.
+            pass
+
+    def clear_fallback(self) -> None:
+        """Called when the keystore took a write and read it back."""
+        try:
+            self.stall_marker.unlink()
+        except OSError:
+            pass
+
+    def verify(self, name: str, value: str) -> bool:
+        """Whether the keystore gives back what was just written to it. "Saved in the system keychain" is said only
+        after this is true: a keystore that accepts a write and then cannot find it would otherwise leave a sign-in
+        nobody can read."""
+        try:
+            if self.mac is None:
+                return self._bounded(lambda: self.keyring.get_password(self.service, name)) == value
+            with self.mac.quiet():
+                return self.keyring.get_password(self.service, name) == value
+        except Exception:  # noqa: BLE001 - not read back is not saved
+            return False
+
+    def _bounded(self, call: Callable[[], Any]) -> Any:
+        """One Linux or Windows keystore call that never waits longer than the stall time."""
+        try:
+            return _within_stall(self.stall_seconds, call)
+        except KeystoreStalled:
+            self.mark_fallback(f"the system keychain did not answer within {self.stall_seconds:g} s")
+            raise
 
     # -- reads ---------------------------------------------------------------
 
@@ -735,8 +862,14 @@ class KeychainAccess:
 
     def _read(self, service: str, name: str, legacy: bool) -> Tuple[Optional[str], str]:
         if self.mac is None:
+            # Never wait on a keystore that does not answer. After a stall in this run it is not asked again; the
+            # store then reads the fallback file.
+            if keystore_stalled():
+                return None, "absent"
             try:
-                value = self.keyring.get_password(service, name)
+                value = self._bounded(lambda: self.keyring.get_password(service, name))
+            except KeystoreStalled:
+                return None, "absent"
             except Exception as error:  # noqa: BLE001
                 logger.warning("could not read secret %r from the keystore: %s", name, error)
                 return None, "absent"
@@ -805,7 +938,7 @@ class KeychainAccess:
         tool, or the other SDK's earlier version, may still read it."""
         try:
             if self.mac is None:
-                self.keyring.set_password(self.service, name, value)
+                self._bounded(lambda: self.keyring.set_password(self.service, name, value))
             else:
                 with self.mac.quiet():
                     self.keyring.set_password(self.service, name, value)
@@ -819,7 +952,8 @@ class KeychainAccess:
 
     def set(self, name: str, value: str) -> None:
         if self.mac is None:
-            self.keyring.set_password(self.service, name, value)
+            # Raises `KeystoreStalled` after the stall time: the store writes the fallback file instead (`store.py`).
+            self._bounded(lambda: self.keyring.set_password(self.service, name, value))
         else:
             try:
                 with self.mac.quiet():
@@ -854,9 +988,9 @@ class KeychainAccess:
     def _delete_own(self, name: str) -> bool:
         if self.mac is None:
             try:
-                self.keyring.delete_password(self.service, name)
+                self._bounded(lambda: self.keyring.delete_password(self.service, name))
                 return True
-            except Exception:  # noqa: BLE001 - absent
+            except Exception:  # noqa: BLE001 - absent, or a stall
                 return False
         try:
             with self.mac.quiet():
@@ -879,9 +1013,9 @@ class KeychainAccess:
         try:
             if self.mac is None:
                 try:
-                    self.keyring.delete_password(self.legacy_service, name)
+                    self._bounded(lambda: self.keyring.delete_password(self.legacy_service, name))
                     removed = True
-                except Exception:  # noqa: BLE001 - absent
+                except Exception:  # noqa: BLE001 - absent, or a stall
                     pass
             elif self.mac.exists(self.legacy_service, None, cache=True) is not False:
                 try:

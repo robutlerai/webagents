@@ -5,7 +5,7 @@ Browser-based login and API key fallback for Robutler/Robutler.
 """
 
 import webbrowser
-from typing import Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 from datetime import datetime, timedelta
 from urllib.parse import urlparse, parse_qs
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -47,7 +47,9 @@ def _base() -> str:
     return platform_url()
 
 
-async def login(api_key: Optional[str] = None, say: Callable[[str], None] = print, base: Optional[str] = None) -> Dict:
+async def login(
+    api_key: Optional[str] = None, say: Callable[[str], None] = print, base: Optional[str] = None, save: bool = True
+) -> Dict:
     """Login to the platform (Robutler/Robutler).
 
     Args:
@@ -59,10 +61,10 @@ async def login(api_key: Optional[str] = None, say: Callable[[str], None] = prin
     """
     if api_key:
         return await _login_with_api_key(api_key, base)
-    return await _login_with_browser(say, base)
+    return await _login_with_browser(say, base, save=save)
 
 
-async def _login_with_browser(say: Callable[[str], None] = print, base: Optional[str] = None) -> Dict:
+async def _login_with_browser(say: Callable[[str], None] = print, base: Optional[str] = None, save: bool = True) -> Dict:
     """Open browser to platform /cli/auth, receive JWT via localhost callback.
 
     Its two lines are the TypeScript sign-in's, word for word
@@ -73,6 +75,7 @@ async def _login_with_browser(say: Callable[[str], None] = print, base: Optional
     state = secrets.token_urlsafe(16)
     port = str(CALLBACK_PORT)
     auth_url = f"{base or _base()}{CLI_AUTH_PATH}?port={port}&state={state}"
+    say(f"Browser on another machine? Run {cli_command('login --code')} instead.")
     say("Opening your browser to confirm the sign-in...")
     say(f"If the browser does not open, visit: {auth_url}")
     webbrowser.open(auth_url)
@@ -90,16 +93,73 @@ async def _login_with_browser(say: Callable[[str], None] = print, base: Optional
     if not token:
         raise ValueError("Authentication failed - invalid callback")
 
-    expires_at = (datetime.utcnow() + timedelta(days=EXPIRES_IN_DAYS)).isoformat()
-    state_obj = get_state()
-    state_obj.set_credentials(
+    if save:
+        save_sign_in(token, username)
+    return {"username": username, "auth_type": "jwt", "token": token}
+
+
+def save_sign_in(token: str, username: str, **extra: Any) -> None:
+    """Store a sign-in: the token in the keystore (or its owner-only file), the rest in credentials.json.
+
+    Separate from the flows so `login` can say "Signed in" BEFORE this runs: saving can take a few
+    seconds when the system keychain is locked (`KEYSTORE_STALL_SECONDS`), and a save that hung used to leave the
+    person with no sign that the code had worked at all."""
+    get_state().set_credentials(
         access_token=token,
         auth_type="jwt",
         username=username,
-        expires_at=expires_at,
+        expires_at=(datetime.utcnow() + timedelta(days=EXPIRES_IN_DAYS)).isoformat(),
         authenticated_at=datetime.utcnow().isoformat(),
+        **extra,
     )
-    return {"username": username, "auth_type": "jwt"}
+
+
+def code_login(
+    ask: Callable[[str], str], say: Callable[[str], None] = print, base: Optional[str] = None, post=None, save: bool = True
+) -> Dict:
+    """Sign in from a machine whose browser is somewhere else (a server, a container, an SSH session), by a one-time
+    code. The TypeScript `codeLogin`'s steps and words (`typescript/src/cli/browser-login.ts`, 2026-11-27; portal
+    lib/auth/cli-code.ts). PKCE: this terminal keeps the verifier and sends only its S256 challenge in the link, so the
+    code is worthless anywhere else. The portal takes the code once, right or wrong. `post` is for the tests.
+    """
+    import base64
+    import hashlib
+    import secrets
+
+    portal = (base or _base()).rstrip("/")
+    verifier = secrets.token_urlsafe(32)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+    say("Open this link in a browser on any device, sign in and press Authorize:")
+    say(f"  {portal}{CLI_AUTH_PATH}?mode=code&challenge={challenge}")
+    code = (ask("Then type the code it shows: ") or "").strip()
+    if not code:
+        raise ValueError("No code entered.")
+    if post is None:
+        import httpx
+
+        def post(url: str, payload: Dict):
+            return httpx.post(url, json=payload, timeout=30.0)
+
+    response = post(f"{portal}/api/auth/cli/exchange", {"code": code, "verifier": verifier})
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    token = body.get("token")
+    if response.status_code >= 400 or not isinstance(token, str):
+        message = body.get("message")
+        # S-798: the portal is whichever one the user pointed the CLI at, so its sentence is printed only after the
+        # CLI's clean() (escape sequences, control and direction characters removed), as the device sign-in does.
+        from ..agent_command import clean
+
+        said = clean(message, 300) if isinstance(message, str) else ""
+        raise ValueError(said or f"The code was not accepted ({response.status_code}).")
+    username = body.get("username") if isinstance(body.get("username"), str) else ""
+    if save:
+        save_sign_in(token, username)
+    return {"username": username, "auth_type": "jwt", "token": token}
 
 
 #: Lucide icons, inlined: this page is served from localhost by the CLI and
@@ -248,6 +308,13 @@ async def _login_with_api_key(api_key: str, base: Optional[str] = None) -> Dict:
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             json={},
         )
+    if resp.status_code == 403:
+        # The portal can retire the key exchange; its sentence names what to run instead.
+        from ..account import retired_exchange_reason
+
+        retired = retired_exchange_reason(resp)
+        if retired:
+            raise ValueError(retired)
     if resp.status_code != 200:
         raise ValueError(f"Token exchange failed: {resp.status_code} {resp.text}")
     data = resp.json()

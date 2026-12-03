@@ -34,7 +34,10 @@
         "publish",
         "link",
         "unlink",
-        "budget"
+        "budget",
+        "files",
+        "project",
+        "lib"
       ]
     ],
     [

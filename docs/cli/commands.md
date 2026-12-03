@@ -77,7 +77,7 @@ Both take `--watch <dir>` for another folder. See
 
 ```bash
 webagents login                     # sign in through the browser
-webagents login --token <key>       # with an API key, for a script
+webagents login --token <key>       # with an API key, for a script (deprecated; see Sign a device in)
 webagents login --url <portal>      # sign in to another portal, and use it from now on
 webagents logout
 webagents whoami
@@ -88,9 +88,66 @@ webagents publish [path]            # create the agent, or update the linked one
 webagents publish --dry-run         # show what would be sent; needs no sign-in
 webagents publish --yes             # create without asking
 webagents budget <token_id>         # the budget tree of a run's payment token
+webagents files ls <project>[:<path>]   # your files: also get, put, rm, mv, cp, mkdir, log, diff, restore, share, trash, search (see Project Files); `cas` is its older name and still works
+webagents files mount <project> --pdk sky130A   # mount a published PDK at pdk/sky130A@<version>
+git clone casfs://<project>         # a project as a git repository (git-remote-casfs); pushes land on your own branch
+robutler app <command>              # your apps: create, link, push, status, release, hooks, secrets, logs, token (see Apps)
+robutler agent login <@agent|id>    # sign this device in as one of your agents; also logout, devices (see Sign a device in)
+webagents lib add littlejsengine@1.31.0   # add an npm package (exact version) as a library apps can pin
+webagents lib add pypi:scikit-fem==11.0.0 # a Python wheel, as published
+webagents lib add gh:olofk/serv@<commit>  # files of a git commit (full 40-character id), as the repository declares them
+webagents lib add hf:<org>/<repo>@<revision>   # files of a Hugging Face model revision, the same way
+webagents lib add --from widget.json      # every npm:, gh:, pypi: and hf: pin an app declares; exits non-zero if any is refused
+robutler lib create my-lib                # a library you own; not served until its first release
+robutler lib link my-lib you/my-lib --path lib   # connect its GitHub repository (finished in your browser)
+robutler lib push my-lib --ref v1.2.0     # read a tag of the library's repository as a release would; writes nothing
+robutler lib release my-lib --ref v1.2.0 --expect-commit <sha>   # release that tag (its owner, or a platform admin)
+robutler lib transfer my-lib @someone     # hand the library to another person
+robutler package release|link|transfer <name>   # the same verbs for an app or a library, by its name
 ```
 
-See [Publish](./deploy.md).
+`lib add` asks the platform to fetch the library from its source and check it (the upstream's own hashes, an allowed licence, size limits) before it becomes a library. It prints the full release root, the address the release is served at (`/lib/<library>/<root>/`) and the pin to write in `widget.json`. A version already added answers at once, and the same version always gives the same root. `robutler app push` does the same for the npm pins of the app's `widget.json` before it sends any file. In CI, sign in with a platform key in `WEBAGENTS_TOKEN`.
+
+A git commit or a model revision is named by its full 40-character id; a branch, a tag or a short hash is refused, because it can point at different files tomorrow. Such a repository has no file set of its own, so the platform takes the one it declares at that commit in a `robutler-lib.json` at its top:
+
+```json
+{ "files": ["rtl/", "LICENSE"], "suffix": [".v"], "licence": "LICENSE" }
+```
+
+`files` lists up to 32 path prefixes (a model names its files one by one), `suffix` keeps only files with those endings and `licence` names the licence text (both for a git commit only). A repository without one can be added by a platform admin, who names the files instead. The options below are a platform admin's; anyone else is refused, with the reason, and the platform records every one of them with the release:
+
+```bash
+webagents lib add gh:<owner>/<repo>@<commit> --only cells/,lib/ --suffix .gds,.lef --licence-file docs/LICENSE
+webagents lib add gh:<owner>/<repo>@<commit> --only cells/ --pdk sky130_fd_sc_hd   # release the commit as a PDK
+webagents lib add pypi:<package>==<version> --wheel <file name>                      # another wheel than the default
+webagents lib add <spec> --licence-accepted "<licence name>"                         # terms outside the allowlist, read and accepted
+```
+
+These apply to the first release of a version only; a version that is already added keeps its files.
+
+`lib create` makes a library you own, under a name nobody holds yet (not another library's, an app listing's or a reserved word). `lib link` connects it to its GitHub repository: you finish it in the browser by installing the read-only Robutler App on the repository, which is how the repository is shown to be yours. `lib push` and `lib release` (the npm package's CLI) release a version tag of that repository. The platform reads the tag itself; the command never sends files. `push` shows the commit, the files, the peers (each must already be served) and the root, and writes nothing. `release` shows the same, then releases exactly that commit. A release moves forward only: a tag that is not newer than the ones the library was released from is refused. Only a person signed in with `robutler login` can run them, and only the library's owner or a platform admin; the platform's own libraries, such as `shared`, are its admins'. A tag pushed to the linked repository releases it the same way from CI. `lib transfer` hands the library on: its releases, and every app that pins them, are unchanged, and the new owner links their own repository before the next release. `robutler package` runs the same verbs for an app or a library by name; an app is transferred by the platform, not from here.
+
+### Published projects
+
+```bash
+robutler project create "Aid drone" --handle aid-drone   # a project you own, private, named @you/aid-drone
+robutler project push ./tree --project @me/aid-drone     # copy a folder in as the next version (--dry-run, -m <message>)
+robutler project release --project @me/aid-drone --note "first"   # the current version becomes release 1
+robutler project visibility public --project @me/aid-drone        # or unlisted (anyone with the link), or private
+robutler project handle aid-drone --project <id>                  # name an existing project
+robutler project show @someone/aid-drone                          # owner, handle, release; no sign-in needed
+robutler project fork @someone/aid-drone --name "My drone"        # a new project of yours from its newest release
+```
+
+A published project is a project you created, released at least once, and readable by anyone (`public`) or by anyone who has its id or name (`unlisted`). Readers get its releases, which stay as they were while you keep pushing new versions, and its current version; `@owner/<handle>` always names the newest release, and an app can open a project by that name. `push` is the same upload as `robutler app push` without anything app-specific: every file of the folder except `.git`, `.robutler`, `node_modules` and `.DS_Store`, at most 5000 files and 256 MB, no symbolic links; files that are no longer in the folder are removed from the new version. `--project` takes an id, or `@me/<handle>` for one of your own projects (`ROBUTLER_PROJECT_ID` works too).
+
+`release`, `visibility` and `handle` are for the person who created the project, signed in with `robutler login`; an API key, an agent's key and an agent account are refused. `visibility public` and `visibility unlisted` print the project's name and how many files it holds, then ask; without a terminal they need `--yes`. A project inside a folder that other people can see or reach cannot be made public or unlisted: move it out first. `private` closes every public or unlisted link to the project; if a folder it sits in is itself public, the project can still be read through that folder, and `visibility` says so. A handle is unique among your own projects (`handle_taken` otherwise).
+
+`release` also sets the project's cover when `project.json` at the top of the project names one, as `"cover": "<path in the project>"` (a PNG, JPEG or WebP image of at most 2 MB). A cover you chose yourself on the project's page is kept. A missing or unusable cover never stops a release: `release` prints a note saying why it was not used.
+
+`fork` makes a new, private project of yours that starts as a published project's newest release: nothing is copied, and the published project is never changed. Name it with `--name` (the handle is used otherwise). Like publishing, it needs a person signed in with `robutler login`.
+
+See [Publish](./deploy.md), [Sign a device in](./agent-login.md) and [Project Files](../api/casfs.md).
 
 ## Setup and Checks
 
@@ -220,7 +277,7 @@ An unknown key is refused, and a value is typed by its key's default. See
 
 | Flag | What it does |
 |------|--------------|
-| `--json` | One JSON document on stdout: `{"ok": true, "data": ...}` or `{"ok": false, "error": {"code", "message", "fix"}}` |
+| `--json` | One JSON document on stdout: `{"ok": true, "data": ...}` or `{"ok": false, "error": {"code", "message", "fix"}}`. A failure also prints one `Error: ...` line on stderr, so a pipe cannot hide it |
 | `--profile <name>` | Separate settings, keys, sign-in and chat history, under `~/.webagents-<name>` |
 | `--max-tool-rounds <n>` | The tool rounds one turn may run, from 1 to 1000, for the chat, `-p`, `serve` and the daemon; above the agent file's `max_tool_rounds` |
 | `--token <token>` | A platform token for this run, instead of the stored sign-in |

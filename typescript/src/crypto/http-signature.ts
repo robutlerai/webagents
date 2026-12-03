@@ -442,24 +442,29 @@ function labelsFor(first: string, count: number): string[] {
 // Signing
 // ---------------------------------------------------------------------------
 
+/** What decides the `Signature-Agent` field of a signed message: the agent URL and the form, or `null` for the device form, which sends none. */
+interface SignatureAgentPlan {
+  url: URL;
+  form: SignatureAgentForm;
+}
+
 /**
- * Sign a message description: the pure core `signRequest` wraps and the
- * tests and vectors call directly. One signature per held key, every one
- * over the same base shape and its own nonce and `keyid`.
+ * The one signing core. `signMessage` (a published key set, with
+ * `Signature-Agent`) and `signDeviceMessage` (a device key, without) both
+ * call it, so the serialisation, the digest, the nonce rules and the
+ * signature base are the same code for both forms.
  */
-export async function signMessage(
-  identity: SigningIdentity,
+async function signWithKeys(
+  getKeys: () => ReadonlyArray<HeldKey>,
   message: MessageToSign,
-  options: SignRequestOptions = {},
-): Promise<SignedMessage> {
-  const agentUrl = assertSignableAgentUrl(identity.issuer, { allowHttp: options.allowHttp });
-  const form = options.form ?? 'dictionary-typed';
-  if (!SIGNATURE_AGENT_FORMS.includes(form)) throw new Error(`unknown Signature-Agent form ${String(form)}`);
+  options: SignRequestOptions,
+  agent: SignatureAgentPlan | null,
+): Promise<{ headers: Omit<SignedHeaders, 'signature-agent'> & { 'signature-agent'?: string }; labels: SignedLabel[]; created: number; expires: number }> {
   const lifetime = options.lifetimeSeconds ?? SIGNATURE_LIFETIME_SECONDS;
   if (!Number.isInteger(lifetime) || lifetime <= 0 || lifetime > SIGNATURE_MAX_LIFETIME_SECONDS) {
     throw new Error(`signature lifetime must be an integer between 1 and ${SIGNATURE_MAX_LIFETIME_SECONDS} seconds`);
   }
-  const keys = identity.getHeldKeys();
+  const keys = getKeys();
   if (keys.length === 0) throw new Error('the identity holds no key to sign with');
   // `AgentIdentity` refuses this at initialize(); a caller's own
   // SigningIdentity gets the same answer here rather than a request the
@@ -506,18 +511,21 @@ export async function signMessage(
   if (new Set(nonces).size !== nonces.length) {
     throw new Error('every label needs its own nonce: the nonce function returned the same value for two labels');
   }
-  const agentValue = signatureAgentValue(`${agentUrl.origin}${agentUrl.pathname}`, form);
+  const form = agent?.form;
+  const agentValue = agent ? signatureAgentValue(`${agent.url.origin}${agent.url.pathname}`, agent.form) : '';
 
   // The `Signature-Agent` field: one member per label for the dictionary
   // forms (the member key equals the label, so both readings of P issue
   // #128 select it; every member carries the same value, since every held
   // key publishes in the same set), a single bare String for the legacy form.
+  // The device form sends no such field and covers no such component.
   const member: SfItem =
     form === 'dictionary-typed'
       ? { value: agentValue, params: [['type', new SfToken('jwks_uri')]] }
       : { value: agentValue };
-  const signatureAgent =
-    form === 'legacy-string'
+  const signatureAgent = !agent
+    ? undefined
+    : form === 'legacy-string'
       ? serializeItem({ value: agentValue })
       : serializeDictionary(labels.map((label) => [label, member] as const));
 
@@ -540,9 +548,13 @@ export async function signMessage(
       { value: '@query' },
       ...(digest ? [{ value: 'content-digest' } as SfItem] : []),
       ...coveredHeaders.map(([name]) => ({ value: name }) as SfItem),
-      form === 'legacy-string'
-        ? { value: 'signature-agent' }
-        : { value: 'signature-agent', params: [['key', label]] },
+      ...(signatureAgent === undefined
+        ? []
+        : [
+            form === 'legacy-string'
+              ? ({ value: 'signature-agent' } as SfItem)
+              : ({ value: 'signature-agent', params: [['key', label]] } as SfItem),
+          ]),
     ];
     const values: string[] = [
       message.method.toUpperCase(),
@@ -557,7 +569,7 @@ export async function signMessage(
       // as an Item WITH its parameters (RFC 9421 section 2.1.2), so
       // `;type=jwks_uri` is inside the signature; the legacy string's value
       // is the whole field.
-      form === 'legacy-string' ? signatureAgent : serializeItem(member),
+      ...(signatureAgent === undefined ? [] : [form === 'legacy-string' ? signatureAgent : serializeItem(member)]),
     ];
     // Design section 2.3, in this order.
     const input: SfInnerList = {
@@ -584,13 +596,98 @@ export async function signMessage(
     signed.push({ label, kid: key.kid, nonce, base });
   }
 
-  const headers: SignedHeaders = {
-    'signature-agent': signatureAgent,
+  const headers = {
+    ...(signatureAgent === undefined ? {} : { 'signature-agent': signatureAgent }),
     'signature-input': serializeDictionary(inputs),
     signature: serializeDictionary(signatures),
     ...(digest ? { 'content-digest': digest } : {}),
   };
   return { headers, labels: signed, created, expires };
+}
+
+/**
+ * Sign a message description: the pure core `signRequest` wraps and the
+ * tests and vectors call directly. One signature per held key, every one
+ * over the same base shape and its own nonce and `keyid`.
+ */
+export async function signMessage(
+  identity: SigningIdentity,
+  message: MessageToSign,
+  options: SignRequestOptions = {},
+): Promise<SignedMessage> {
+  const agentUrl = assertSignableAgentUrl(identity.issuer, { allowHttp: options.allowHttp });
+  const form = options.form ?? 'dictionary-typed';
+  if (!SIGNATURE_AGENT_FORMS.includes(form)) throw new Error(`unknown Signature-Agent form ${String(form)}`);
+  const signed = await signWithKeys(() => identity.getHeldKeys(), message, options, { url: agentUrl, form });
+  return signed as SignedMessage;
+}
+
+// ---------------------------------------------------------------------------
+// The device form
+// ---------------------------------------------------------------------------
+
+/**
+ * THE DEVICE FORM. A device that signed in with `robutler agent login` holds
+ * one Ed25519 key the platform already knows (the agent's owner approved it),
+ * so nothing is published and nothing is fetched: the request carries NO
+ * `Signature-Agent` header and `signature-agent` is not covered. Everything
+ * else is the form above, byte for byte:
+ *
+ *   Signature-Input: sig1=("@method" "@authority" "@path" "@query" ["content-digest"] ["authorization"]);created=...;expires=...;keyid="<thumbprint>";alg="ed25519";nonce="...";tag="web-bot-auth"
+ *   Signature:       sig1=:<base64 of the 64 signature bytes>:
+ *   Content-Digest:  sha-256=:<base64>:        (whenever there is a body, also `{}`)
+ *
+ * `authorization` is covered whenever the message carries an `Authorization`
+ * header, so an access token sent beside the signature cannot be lifted onto
+ * another request. Exactly one label: a device holds one key.
+ */
+export type DeviceSignOptions = Pick<SignRequestOptions, 'label' | 'lifetimeSeconds' | 'coveredHeaders' | 'created'> & {
+  /** TEST SEAM: a fixed nonce. Production callers never pass it; a reused nonce is refused. */
+  nonce?: string;
+};
+
+/** The headers a device-signed message carries. Never `signature-agent`. */
+export type DeviceSignedHeaders = Omit<SignedHeaders, 'signature-agent'>;
+
+export interface DeviceSignedMessage {
+  headers: DeviceSignedHeaders;
+  label: SignedLabel;
+  created: number;
+  expires: number;
+}
+
+/** Sign a message description with a device key (the device form above). `key.kid` must be the key's RFC 7638 thumbprint. */
+export async function signDeviceMessage(
+  key: HeldKey,
+  message: MessageToSign,
+  options: DeviceSignOptions = {},
+): Promise<DeviceSignedMessage> {
+  const hasAuthorization = readHeader(message.headers, 'authorization') !== null;
+  const coveredHeaders = [...(hasAuthorization ? ['authorization'] : []), ...(options.coveredHeaders ?? [])];
+  const signed = await signWithKeys(() => [key], message, { ...options, coveredHeaders }, null);
+  return { headers: signed.headers as DeviceSignedHeaders, label: signed.labels[0], created: signed.created, expires: signed.expires };
+}
+
+/**
+ * Sign a `Request` with a device key: a new `Request` with the same method,
+ * URL, headers, body, redirect mode and signal, plus `Signature-Input`,
+ * `Signature` and, with a body, `Content-Digest`. A `Signature-Agent` header
+ * on the input is removed: the device form must not send one.
+ */
+export async function signDeviceRequest(key: HeldKey, request: Request, options: DeviceSignOptions = {}): Promise<Request> {
+  const hasBody = request.body !== null;
+  const body = hasBody ? new Uint8Array(await request.arrayBuffer()) : undefined;
+  const signed = await signDeviceMessage(key, { method: request.method, url: request.url, body, headers: request.headers }, options);
+  const headers = new Headers(request.headers);
+  headers.delete('signature-agent');
+  for (const [name, value] of Object.entries(signed.headers)) headers.set(name, value);
+  return new Request(request.url, {
+    method: request.method,
+    headers,
+    body: hasBody ? body : undefined,
+    redirect: request.redirect,
+    signal: request.signal,
+  });
 }
 
 /**

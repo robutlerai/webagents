@@ -90,7 +90,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import urlsplit
 
 import httpx
@@ -682,19 +682,21 @@ class SignatureParams:
 
 
 def covered_components(
-    form: str,
+    form: Optional[str],
     label: str,
     has_body: bool,
     covered_headers: Sequence[str] = (),
 ) -> List[Item]:
     """Design section 2.2, in order. `content-digest` is covered iff there is
     a body; the covered headers (design 6.4, already normalised) sit between
-    the body digest and the `signature-agent` member, which stays last."""
+    the body digest and the `signature-agent` member, which stays last.
+    `form=None` is the device form: no `signature-agent` component at all."""
     components = [Item("@method"), Item("@authority"), Item("@path"), Item("@query")]
     if has_body:
         components.append(Item("content-digest"))
     components.extend(Item(name) for name in covered_headers)
-    components.append(signature_agent_component(form, label))
+    if form is not None:
+        components.append(signature_agent_component(form, label))
     return components
 
 
@@ -725,7 +727,7 @@ def build_signature_base(component_values: Sequence[Tuple[Item, str]], params: I
 def component_values(
     target: RequestTarget,
     agent_url: str,
-    form: str,
+    form: Optional[str],
     label: str,
     digest: Optional[str],
     covered_values: Sequence[Tuple[str, str]] = (),
@@ -742,7 +744,8 @@ def component_values(
     if digest is not None:
         values.append((Item("content-digest"), digest))
     values.extend((Item(name), value) for name, value in covered_values)
-    values.append((signature_agent_component(form, label), signature_agent_component_value(agent_url, form)))
+    if form is not None:
+        values.append((signature_agent_component(form, label), signature_agent_component_value(agent_url, form)))
     return values
 
 
@@ -931,6 +934,134 @@ def sign_request(
     return SignedRequest(headers=headers, signatures=records, target=target)
 
 
+# --------------------------------------------------------------------------
+# The device form
+# --------------------------------------------------------------------------
+#
+# A device that signed in with `robutler agent login` holds ONE Ed25519 key the
+# platform already knows (the agent's owner approved it), so nothing is
+# published and nothing is fetched: the request carries NO `Signature-Agent`
+# header and `signature-agent` is not covered. Everything else is the form
+# above, byte for byte, made by the same functions:
+#
+#   Signature-Input: sig1=("@method" "@authority" "@path" "@query" ["content-digest"] ["authorization"]);created=...;expires=...;keyid="<thumbprint>";alg="ed25519";nonce="...";tag="web-bot-auth"
+#   Signature:       sig1=:<base64 of the 64 signature bytes>:
+#   Content-Digest:  sha-256=:<base64>:        (whenever there is a body, also `{}`)
+#
+# `authorization` is covered whenever the message carries an `Authorization`
+# header, so an access token sent beside the signature cannot be lifted onto
+# another request. Exactly one label: a device holds one key.
+
+#: The headers a device-signed request may carry. `Signature-Agent` is never one of them.
+DEVICE_SIGNATURE_HEADERS = ("Signature-Input", "Signature", "Content-Digest")
+
+
+def sign_device_request(
+    key: SigningKey,
+    method: str,
+    url: Union[str, httpx.URL],
+    body: bytes = b"",
+    *,
+    label: str = DEFAULT_LABEL,
+    lifetime: int = SIGNATURE_LIFETIME_S,
+    created: Optional[int] = None,
+    nonce: Optional[str] = None,
+    headers: Optional[Union[Mapping[str, str], httpx.Headers]] = None,
+    covered_headers: Optional[Sequence[str]] = None,
+) -> SignedRequest:
+    """Sign one request with a device key (the device form above).
+
+    `key.thumbprint` is the `keyid`. `body` is the exact bytes that will be
+    sent; any body, the two bytes `{}` included, is covered by
+    `content-digest`. `headers` are the message's own fields: when they carry
+    `Authorization` it is covered, first among the covered headers.
+    `created` and `nonce` exist for deterministic tests and the shared
+    vectors; production callers leave them unset.
+    """
+    if not isinstance(key, SigningKey):
+        raise SigningError("a device signs with one SigningKey")
+    lifetime = check_lifetime(lifetime)
+    target = request_target(method, url)
+    body = bytes(body or b"")
+    digest = content_digest(body) if body else None
+    names: List[str] = list(covered_headers or ())
+    if _read_header(headers, "authorization") is not None:
+        names.insert(0, "authorization")
+    covered = resolve_covered_headers(headers, names)
+    covered_names = [name for name, _ in covered]
+    label = signature_labels(label, 1)[0]
+    if nonce is not None and (not isinstance(nonce, str) or not nonce):
+        raise SigningError("a nonce must be a non-empty string")
+    if created is not None and (isinstance(created, bool) or not isinstance(created, int)):
+        raise SigningError("created must be an integer")
+    created_at = int(time.time()) if created is None else created
+    expires_at = created_at + lifetime
+    nonce = nonce if nonce is not None else new_nonce()
+
+    params = SignatureParams(created=created_at, expires=expires_at, keyid=key.thumbprint, nonce=nonce)
+    components = covered_components(None, label, digest is not None, covered_names)
+    params_list = signature_params_inner_list(components, params)
+    base = build_signature_base(component_values(target, "", None, label, digest, covered), params_list)
+    signature = key.private_key.sign(base.encode("ascii"))
+    signed_headers = {
+        "Signature-Input": serialize_dictionary([(label, params_list)]),
+        "Signature": serialize_dictionary([(label, Item(signature))]),
+    }
+    if digest is not None:
+        signed_headers["Content-Digest"] = digest
+    record = SignatureRecord(
+        label=label,
+        keyid=key.thumbprint,
+        created=created_at,
+        expires=expires_at,
+        nonce=nonce,
+        base=base,
+        signature=signature,
+    )
+    return SignedRequest(headers=signed_headers, signatures=[record], target=target)
+
+
+class DeviceAuth(httpx.Auth):
+    """`httpx.Auth` that signs every request with a device key, in the device
+    form: `Signature-Input`, `Signature` and, with a body, `Content-Digest`.
+    A `Signature-Agent` header already on the request is removed. `clock`
+    returns the epoch seconds to sign with (a device with no clock of its own
+    passes the platform's); the default is this machine's."""
+
+    requires_request_body = True
+
+    def __init__(
+        self,
+        key: SigningKey,
+        *,
+        lifetime: int = SIGNATURE_LIFETIME_S,
+        clock: Optional[Callable[[], int]] = None,
+    ) -> None:
+        if not isinstance(key, SigningKey):
+            raise SigningError("a device signs with one SigningKey")
+        self.key = key
+        self.lifetime = check_lifetime(lifetime)
+        self.clock = clock
+
+    def auth_flow(self, request: httpx.Request):
+        for name in SIGNATURE_HEADERS:
+            request.headers.pop(name, None)
+        signed = sign_device_request(
+            self.key,
+            request.method,
+            request.url,
+            request.content,
+            lifetime=self.lifetime,
+            created=self.clock() if self.clock is not None else None,
+            headers=request.headers,
+        )
+        request.headers.update(signed.headers)
+        if signed.target is not None:
+            apply_signed_target(request, signed.target)
+        yield request
+
+
+
 class WebBotAuth(httpx.Auth):
     """`httpx.Auth` that signs every request with the agent's held keys.
 
@@ -1003,6 +1134,8 @@ __all__ = [
     "CARD_SUFFIX",
     "DEFAULT_LABEL",
     "DEFAULT_SIGNATURE_AGENT_FORM",
+    "DEVICE_SIGNATURE_HEADERS",
+    "DeviceAuth",
     "InnerList",
     "Item",
     "KEY_SET_SUFFIX",
@@ -1043,6 +1176,7 @@ __all__ = [
     "serialize_item",
     "serialize_member",
     "serialize_parameters",
+    "sign_device_request",
     "sign_request",
     "signature_agent_component",
     "signature_agent_component_value",

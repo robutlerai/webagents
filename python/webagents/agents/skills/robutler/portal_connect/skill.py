@@ -199,7 +199,8 @@ NO_CREDENTIAL_MESSAGE = (
     "No portal credential for this agent. Either serve it through create_server at a public "
     "https URL (set public_url / WEBAGENTS_PUBLIC_URL), so its signing identity opens the socket "
     "and no token is needed; or run `webagents publish` in the agent's directory, which stores "
-    "the agent's key where this skill finds it; or set WEBAGENTS_AGENT_TOKEN to a per-agent key."
+    "the agent's key where this skill finds it; or set WEBAGENTS_AGENT_TOKEN to a per-agent key; "
+    "or, on a device with no public URL, sign in once with `robutler agent login <agent>`."
 )
 
 _SIGNING_FIX = (
@@ -207,6 +208,39 @@ _SIGNING_FIX = (
     "https URL (set public_url / WEBAGENTS_PUBLIC_URL), or set WEBAGENTS_AGENT_TOKEN to a "
     "per-agent API key minted with POST /api/agents/{id}/api-key."
 )
+
+
+def identity_can_sign(identity: Optional[SigningIdentity]) -> bool:
+    """Whether the identity can sign for the platform: it holds a key and has
+    a public https agent URL."""
+    if identity is None:
+        return False
+    from webagents.crypto.http_signature import SigningError, assert_signable_agent_url
+
+    keys, agent_url = identity
+    if not keys:
+        return False
+    try:
+        assert_signable_agent_url(agent_url)
+    except SigningError:
+        return False
+    return True
+
+
+def find_device_credential(agent_name: str, portal_ws_url: str) -> Optional[Tuple["SigningKey", str]]:
+    """The stored device sign-in (`robutler agent login`) for an agent on the
+    portal a socket URL names, as `(key, platform username)`, or `None`.
+    Looked for only when nothing else is configured."""
+    try:
+        from webagents.utils.device_store import load_device_sign_in
+
+        found = load_device_sign_in(agent_name, _http_spelling(portal_ws_url))
+    except Exception:  # noqa: BLE001 - unreadable is the same as absent here
+        return None
+    if found is None:
+        return None
+    sign_in, device = found
+    return device.signing_key, sign_in.username
 
 
 def check_portal_credential(token: str, *, identity: Optional[SigningIdentity]) -> None:
@@ -383,6 +417,12 @@ class PortalConnectSkill(Skill):
         self._signing_keys: Optional[Sequence["SigningKey"]] = cfg.get("signing_keys")
         self._agent_url: Optional[str] = cfg.get("agent_url")
         self._identity_configured = bool(self._signing_keys) or bool(self._agent_url)
+        # A device sign-in (`robutler agent login`) as `(key, platform
+        # username)`: configured, or found at start() when neither a token nor
+        # the identity can open the socket. It signs the handshake in the
+        # device form (no `Signature-Agent`; the platform holds the key).
+        self._device: Optional[Tuple["SigningKey", str]] = cfg.get("device")
+        self._device_active = False
         # Whether the CURRENT connection was signed open, which is what lets
         # a session.create for the signing agent omit its token.
         self._signed_connection = False
@@ -543,6 +583,7 @@ class PortalConnectSkill(Skill):
         # token connection the platform requires the token in session.create,
         # so that entry is refused here rather than as a session.error later.
         first_token = (self.agents[0].get("token") or "") if self.agents else ""
+        self._device_active = False
         for index, entry in enumerate(self.agents):
             token = entry.get("token") or ""
             if token:
@@ -554,6 +595,15 @@ class PortalConnectSkill(Skill):
                     "connection is opened by a token, on which every session.create must carry one. "
                     "Set the per-agent token for this agent."
                 )
+            # A stored device sign-in is the last resort: looked for only when
+            # there is no token and no identity the platform could verify. It
+            # speaks for the first agent only.
+            if index == 0 and not identity_can_sign(self.signing_identity):
+                if self._device is None:
+                    self._device = find_device_credential(entry.get("name", ""), self.portal_ws_url)
+                if self._device is not None:
+                    self._device_active = True
+                    continue
             check_portal_credential("", identity=self.signing_identity)
         self._started = True
         self._connection_task = asyncio.create_task(self._connect_and_serve())
@@ -567,6 +617,11 @@ class PortalConnectSkill(Skill):
                 self._signed_connection = False
                 if token:
                     url = f"{self.portal_ws_url}?token={token}"
+                elif self._device_active and self._device is not None:
+                    # Signed per attempt, as below: a nonce is used once.
+                    url = self.portal_ws_url
+                    connect_kwargs = _handshake_headers_kwarg(self._sign_upgrade_as_device())
+                    self._signed_connection = True
                 elif self.signing_identity is not None:
                     # Signed HERE, per attempt, never once for the loop: the
                     # nonce is single-use and the window sixty seconds, so a
@@ -648,6 +703,17 @@ class PortalConnectSkill(Skill):
         signed = sign_request(list(keys), agent_url, "GET", _http_spelling(self.portal_ws_url))
         return dict(signed.headers)
 
+    def _sign_upgrade_as_device(self) -> Dict[str, str]:
+        """The same for a device sign-in: ``GET`` on the socket URL in the
+        device form, so ``Signature-Input`` and ``Signature`` and no
+        ``Signature-Agent``."""
+        from webagents.crypto.http_signature import sign_device_request
+
+        if self._device is None:
+            raise PortalCredentialError(NO_CREDENTIAL_MESSAGE)
+        signed = sign_device_request(self._device[0], "GET", _http_spelling(self.portal_ws_url))
+        return dict(signed.headers)
+
     async def _run_ping_loop(self) -> None:
         """Send UAMP ping periodically (runs until connection closed)."""
         try:
@@ -695,6 +761,11 @@ class PortalConnectSkill(Skill):
                     "Portal Connect: agent '%s' is '%s' on the platform (named by its key)",
                     agent_name, claimed,
                 )
+        elif self._device_active and self._device is not None and self._device[1]:
+            # A device sign-in recorded the agent's platform name.
+            if self.agents and self.agents[0].get("name") == agent_name and self._device[1] != agent_name:
+                platform_name = self._device[1]
+                self._local_name_for[platform_name] = agent_name
         session: Dict[str, str] = {"agent": platform_name}
         if token:
             session["token"] = token

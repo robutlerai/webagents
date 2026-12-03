@@ -12,6 +12,8 @@
  * JWT and the user it belongs to. Verified to exist against the portal.
  */
 
+import { clean } from './app-api';
+
 export interface ValidationResult {
   ok: boolean;
   /** Why it failed, phrased for a person who just pasted a key. */
@@ -19,10 +21,24 @@ export interface ValidationResult {
   username?: string;
   /** The exchanged CLI token, when the portal returned one. */
   accessToken?: string;
+  /** True when the portal no longer exchanges keys: `reason` is its own sentence, naming what to run instead. */
+  retired?: boolean;
 }
 
 /** How long to wait before giving up. A login prompt must not hang. */
 const TIMEOUT_MS = 15_000;
+
+/** The portal's sentence when it answered 403 `key_exchange_retired`, made safe to print; else null. */
+async function retiredExchange(response: Response): Promise<string | null> {
+  try {
+    const body = (await response.clone().json()) as { error?: unknown; error_description?: unknown };
+    if (body?.error !== 'key_exchange_retired') return null;
+    const sentence = typeof body.error_description === 'string' ? clean(body.error_description, 500) : '';
+    return sentence || 'the portal no longer exchanges API keys. Run `robutler login`, or `robutler agent login <agent>` on a device.';
+  } catch {
+    return null;
+  }
+}
 
 export async function validateToken(
   portalUrl: string,
@@ -52,6 +68,12 @@ export async function validateToken(
     };
   }
 
+  if (response.status === 403) {
+    // The portal can retire the key exchange. Its answer says what to run
+    // instead, so it is shown as it is, on one line.
+    const retired = await retiredExchange(response);
+    if (retired) return { ok: false, reason: retired, retired: true };
+  }
   if (response.status === 401 || response.status === 403) {
     return { ok: false, reason: 'the portal rejected that key' };
   }

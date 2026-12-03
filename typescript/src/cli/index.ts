@@ -5,7 +5,7 @@
  * Full command-line interface for WebAgents (17 command groups).
  */
 
-import { Command } from 'commander';
+import { Command, Help } from 'commander';
 import {
   ConfigStore,
   DEFAULTS,
@@ -635,6 +635,7 @@ program
   // production. The default is now the shared resolver's answer.
   .option('-u, --url <url>', 'Portal URL (default: platform.url, or ROBUTLER_API_URL)')
   .option('-t, --token <token>', 'API key to sign in with, instead of the browser')
+  .option('--code', 'Sign in from a machine without a browser: open a link anywhere and type the code it shows')
   .action(async (options) => {
     const explicitUrl: string | undefined = options.url
       ? String(options.url).trim().replace(/\/+$/, '')
@@ -644,7 +645,27 @@ program
     let token: string | undefined = options.token;
     let result: import('./auth-check.js').ValidationResult;
 
-    if (!token && process.stdin.isTTY) {
+    if (!token && options.code) {
+      const { codeLogin } = await import('./browser-login.js');
+      const { createInterface } = await import('node:readline/promises');
+      try {
+        const signedIn = await codeLogin(portalUrl, {
+          ask: async (q) => {
+            const rl = createInterface({ input: process.stdin, output: process.stdout });
+            try {
+              return await rl.question(q);
+            } finally {
+              rl.close();
+            }
+          },
+        });
+        result = { ok: true, accessToken: signedIn.token, username: signedIn.username };
+        token = signedIn.token;
+      } catch (err) {
+        console.error(`Could not sign in: ${(err as Error).message}`);
+        process.exit(1);
+      }
+    } else if (!token && process.stdin.isTTY) {
       // THE BROWSER, as the Python CLI does (2026-09-24, `browser-login.ts`):
       // the portal asks the person to approve and redirects the token back
       // to this terminal. A pasted key stays available as `--token`.
@@ -677,7 +698,8 @@ program
       const { validateToken } = await import('./auth-check.js');
       result = await validateToken(portalUrl, token);
       if (!result.ok) {
-        console.error(`Could not authenticate: ${result.reason}`);
+        // A retired key exchange answers with its own sentence, naming what to run instead.
+        console.error(result.retired ? result.reason : `Could not authenticate: ${result.reason}`);
         process.exit(1);
       }
     }
@@ -690,7 +712,14 @@ program
     // key means a stolen credential file is bounded in both time and scope.
     // Falls back to the pasted key only if the portal returned no token, which
     // a 2xx without a parseable body can do.
-    const { setToken } = await import('./credentials.js');
+    //
+    // "Signed in" FIRST: the sign-in is done once the portal accepted it, and saving it can take a few
+    // seconds when the system keychain is locked (`KEYSTORE_STALL_MS`). Before, a save that hung left the person
+    // with no sign the code had worked at all.
+    console.log(
+      `Signed in${result.username ? ` as @${result.username}` : ''} on ${portalUrl}.`,
+    );
+    const { setToken, tokenFileNote } = await import('./credentials.js');
     const backend = await setToken(result.accessToken ?? token);
 
     // THE TOKEN AND THE PORTAL HAVE TO STAY TOGETHER. An explicit `--url` used
@@ -713,13 +742,18 @@ program
       }
     }
 
-    console.log(
-      `Authenticated${result.username ? ` as @${result.username}` : ''} on ${portalUrl}.`,
-    );
+    // One calm line on where the sign-in lives. When the machine's keychain is locked or absent the token goes to a
+    // file only this user can read; that is the designed fallback, not a failure, so it is said as a fact.
+    const note = backend === 'file' ? tokenFileNote() : null;
     console.log(
       backend === 'keystore'
-        ? 'Token stored in your OS keystore.'
-        : 'No OS keystore here; token stored in an owner-only file (0600).',
+        ? 'Your sign-in is saved in the system keychain.'
+        : `Your sign-in is saved in ${note?.path || 'an owner-only file'}, readable only by you` +
+            (note?.why === 'linux'
+              ? '.'
+              : note?.keystoreRefused
+                ? ` (the system keychain could not keep it: ${note.keystoreRefused}).`
+                : ' (this machine has no system keychain).'),
     );
   });
 
@@ -790,6 +824,230 @@ program
     for (const line of result.lines) console.log(line);
     console.log(result.totals);
   });
+
+/**
+ * `robutler files`: your files on Robutler, text and binary (src/cli/files-command.ts). `cas` is the earlier name and
+ * still works as an alias; the help lists `files` (the Robutler section, shared with the Python CLI in
+ * python/tests/fixtures/cli/help_groups.json, whose `files` takes the same words).
+ */
+program
+  .command('files')
+  .alias('cas')
+  .description('Your files on Robutler: ls, stat, get, put, rm, mv, cp, mkdir, log, diff, restore, share, trash, search, projects')
+  .argument('<command>', 'ls, stat, cat, get, put, rm, mv, cp, mkdir, log, diff, restore, mounts, mount, unmount, update, projects, project, search, share, unshare, shares, trash, untrash, open')
+  .argument('[args...]', 'A <project>[:<path>] target or a file id, then what the command takes')
+  .option('-o, --output <file>', 'get, cat: write the bytes to this file')
+  .option('-m, --message <text>', 'put, rm, mv, cp, mkdir, restore: the commit message')
+  .option('-n, --count <n>', 'log: how many versions (default 20)')
+  .option('--with <who>', 'share, unshare: @name or an account id')
+  .option('--role <role>', 'share: viewer or editor (default viewer)')
+  .option('--public', 'share: anyone with the link can view; unshare: turn the link off')
+  .option('--listed', 'share --public: also public, not only by link')
+  .option('--shared', 'projects: include projects shared with you')
+  .option('--parent <id>', 'project create: the folder to make it in')
+  .option('--pdk <pkg>', 'mount: a published PDK, as <pkg> or <pkg>@<version>')
+  .option('--root <sha>', 'mount, update: the root to pin')
+  .action(async (sub: string, args: string[], options: import('./files-command.js').FilesOptions) => {
+    const [{ CasFs }, { DirChunkCache, localPackageBackend }, { runFiles, ContentApi }, { getToken }, { jsonEnabled, emit, fail }, fsp, fsNode, streamP] = await Promise.all([
+      import('../casfs/index.js'),
+      import('../casfs/local.js'),
+      import('./files-command.js'),
+      import('./credentials.js'),
+      import('./output.js'),
+      import('node:fs/promises'),
+      import('node:fs'),
+      import('node:stream/promises'),
+    ]);
+    const [baseUrl] = resolvePlatformUrl();
+    const token = await getToken().catch(() => null);
+    const casFs = CasFs.platform({ baseUrl, token, cache: new DirChunkCache() });
+    casFs.opts.localPackage = localPackageBackend;
+    const api = new ContentApi({ baseUrl, token });
+    const json = jsonEnabled(program);
+    try {
+      const out = await runFiles(casFs, api, sub, args ?? [], options, {
+        out: (line) => (json ? undefined : console.log(line)),
+        write: (bytes) => (json ? undefined : process.stdout.write(bytes)),
+        readFile: async (p) => new Uint8Array(await fsp.readFile(p)),
+        openFile: async (p) => {
+          const fh = await fsp.open(p, 'r');
+          const { size } = await fh.stat();
+          return {
+            size,
+            slice: async (start, end) => {
+              const buf = new Uint8Array(end - start);
+              let got = 0;
+              while (got < buf.length) {
+                const { bytesRead } = await fh.read(buf, got, buf.length - got, start + got);
+                if (bytesRead === 0) throw new Error(`${p} changed while it was being uploaded`);
+                got += bytesRead;
+              }
+              return buf;
+            },
+            close: () => fh.close(),
+          };
+        },
+        writeFile: async (p, parts) => {
+          const { Readable } = await import('node:stream');
+          await streamP.pipeline(Readable.from(parts), fsNode.createWriteStream(p));
+        },
+      });
+      if (json) emit({ result: out });
+    } catch (e) {
+      const err = e as { code?: string; message?: string };
+      if (json) {
+        fail(err.code ?? 'files_failed', err.message ?? String(e));
+        return;
+      }
+      console.error(err.message ?? String(e));
+      process.exit(1);
+    }
+  });
+
+/**
+ * `robutler project`: publish one of your own projects (src/cli/project-command.ts): create, push, release, visibility,
+ * handle, show, and remix someone's published project into a new one of yours (fork). One command with its words, like `files`; the Python CLI declares the same words and answers them by
+ * name (python/tests/fixtures/cli/help_groups.json lists `project` in the Robutler section).
+ */
+program
+  .command('project')
+  .description('Publish your own projects: create, push, release, visibility, handle, show, fork')
+  .argument('<command>', 'create, push, release, visibility, handle, show, fork')
+  .argument('[args...]', 'What the command takes: a name, a folder, a level, a handle, or <id|@owner/slug>')
+  .option('--project <ref>', 'push, release, visibility, handle: the project, as an id or @me/<handle>')
+  .option('--handle <slug>', 'create: also name it @you/<slug>')
+  .option('--dry-run', 'push: say what would change and send nothing')
+  .option('-m, --message <text>', "push: the version's message")
+  .option('--note <text>', "release: the release's note")
+  .option('--yes', 'visibility: do not ask (needed without a terminal for public and unlisted)')
+  .option('--name <name>', 'fork: the name of your new project')
+  .action(async (sub: string, args: string[], options: import('./project-command.js').ProjectOptions) => {
+    const [{ runProject }, { getToken }, { jsonEnabled }, { promptLine }] = await Promise.all([
+      import('./project-command.js'),
+      import('./credentials.js'),
+      import('./output.js'),
+      import('./prompt.js'),
+    ]);
+    const [baseUrl] = resolvePlatformUrl();
+    const token = await getToken().catch(() => null);
+    const code = await runProject(
+      { command: sub, args: args ?? [], options, json: jsonEnabled(program) },
+      {
+        cwd: process.cwd(),
+        env: process.env,
+        baseUrl,
+        token,
+        out: (line) => process.stdout.write(`${line}\n`),
+        err: (line) => process.stderr.write(`${line}\n`),
+        isTTY: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+        confirm: async (question) => /^y(es)?$/i.test(((await promptLine(`${question} [y/N] `)) ?? '').trim()),
+        openDraft: async (projectId) => {
+          const [{ CasFs }, { DirChunkCache }] = await Promise.all([import('../casfs/index.js'), import('../casfs/local.js')]);
+          return CasFs.platform({ baseUrl, token, cache: new DirChunkCache() }).open(projectId);
+        },
+      },
+    );
+    if (code !== 0) process.exit(code);
+  });
+
+const libCmd = program.command('lib').description('Libraries apps can pin: add third-party libraries; create, link, release and transfer a library');
+libCmd
+  .command('add')
+  .description('Add third-party libraries (npm, pypi:, gh:, hf:; exact versions and full commits), or every such pin of an app with --from widget.json')
+  .argument('[specs...]', '<package>@<exact version>, pypi:<package>==<version>, gh:<owner>/<repo>@<commit> or hf:<org>/<repo>@<revision>')
+  .option('--from <file>', 'Add every npm:, gh:, pypi: and hf: pin in this widget.json')
+  .option('--integrity <sha512>', 'The sha512 from a lockfile, as a second check (one npm package only)')
+  .option('--only <list>', 'Platform admins: the files to take, as path prefixes separated by commas (npm, gh:, hf:)')
+  .option('--suffix <list>', 'Platform admins: keep only files ending in one of these, separated by commas (gh:)')
+  .option('--licence-file <path>', 'Platform admins: where the licence text is in the repository (gh:)')
+  .option('--licence-accepted <name>', 'Platform admins: a licence outside the allowlist that you read and accepted; the release records it')
+  .option('--wheel <file>', 'Platform admins: the wheel to take, by file name (pypi:)')
+  .option('--pdk <name>', 'Platform admins: release the commit as the PDK pdk/<name> (gh:)')
+  .action(async (specs: string[], raw: { from?: string; integrity?: string; only?: string; suffix?: string; licenceFile?: string; licenceAccepted?: string; wheel?: string; pdk?: string }) => {
+    const [{ runLibAdd }, { getToken }, { jsonEnabled, emit, fail }, fs] = await Promise.all([
+      import('./lib-command.js'),
+      import('./credentials.js'),
+      import('./output.js'),
+      import('node:fs'),
+    ]);
+    const { splitList } = await import('./lib-command.js');
+    const options = { from: raw.from, integrity: raw.integrity, only: splitList(raw.only), suffix: splitList(raw.suffix), licenceFile: raw.licenceFile, licenceAccepted: raw.licenceAccepted, wheel: raw.wheel, pdk: raw.pdk };
+    const [baseUrl] = resolvePlatformUrl();
+    const token = await getToken().catch(() => null);
+    const json = jsonEnabled(program);
+    const { results, ok } = await runLibAdd((url, init) => fetch(url, init), baseUrl, token, specs ?? [], options, {
+      out: (line) => (json ? undefined : console.log(line)),
+      err: (line) => (json ? undefined : console.error(line)),
+      readFile: (p) => fs.readFileSync(p, 'utf-8'),
+    });
+    if (json) {
+      if (!ok) fail('lib_add_refused', results.filter((r) => !r.ok).map((r) => `${r.spec}: ${r.message ?? r.error}`).join('; ') || 'nothing was added');
+      else emit({ results });
+      return;
+    }
+    if (!ok) process.exit(1);
+  });
+
+/** `lib push` and `lib release`: the same run, `lib-release-command.ts`. */
+async function runLibReleaseCommand(command: 'push' | 'release', name: string | undefined, options: { ref?: string; expectCommit?: string; dryRun?: boolean }): Promise<void> {
+  const [{ runLibRelease }, { getToken }, { jsonEnabled }] = await Promise.all([import('./lib-release-command.js'), import('./credentials.js'), import('./output.js')]);
+  const [baseUrl] = resolvePlatformUrl();
+  const token = await getToken().catch(() => null);
+  const code = await runLibRelease(
+    { command, name, ref: options.ref, expectCommit: options.expectCommit, dryRun: options.dryRun, json: jsonEnabled(program) },
+    { baseUrl, token, out: (line) => process.stdout.write(`${line}\n`), err: (line) => process.stderr.write(`${line}\n`) },
+  );
+  if (code !== 0) process.exit(code);
+}
+
+/** `lib create`, `lib link` and `lib transfer`: a library a person owns (`lib-owner-command.ts`). */
+async function runLibOwnerCommand(input: import('./lib-owner-command.js').LibOwnerInput): Promise<void> {
+  const [{ runLibOwner }, { getToken }, { jsonEnabled }, { openInBrowser }] = await Promise.all([import('./lib-owner-command.js'), import('./credentials.js'), import('./output.js'), import('./browser-login.js')]);
+  const [baseUrl] = resolvePlatformUrl();
+  const token = await getToken().catch(() => null);
+  const code = await runLibOwner(
+    { ...input, json: jsonEnabled(program) },
+    { baseUrl, token, out: (line) => process.stdout.write(`${line}\n`), err: (line) => process.stderr.write(`${line}\n`), openBrowser: openInBrowser },
+  );
+  if (code !== 0) process.exit(code);
+}
+
+libCmd
+  .command('create')
+  .description('Create a library you own (it has no release until you release a tag of its repository)')
+  .argument('<name>', 'Lower case letters, digits and "-", for example my-lib')
+  .action(async (name: string) => runLibOwnerCommand({ command: 'create', name }));
+
+libCmd
+  .command('link')
+  .description("Connect a library you own to its GitHub repository (finished in your browser)")
+  .argument('<name>', 'The library')
+  .argument('<repo>', 'owner/name on GitHub')
+  .option('--path <dir>', 'The folder of the repository that holds the library')
+  .action(async (name: string, repo: string, options: { path?: string }) => runLibOwnerCommand({ command: 'link', name, repo, path: options.path }));
+
+libCmd
+  .command('transfer')
+  .description('Hand a library you own to another person')
+  .argument('<name>', 'The library')
+  .argument('<user>', '@username of the new owner')
+  .action(async (name: string, to: string) => runLibOwnerCommand({ command: 'transfer', name, to }));
+
+libCmd
+  .command('push')
+  .description("Read a tag of a platform library's repository as a release would, and show what it holds (writes nothing)")
+  .argument('<name>', 'The library, for example shared')
+  .option('--ref <tag>', 'The version tag, for example v1.2.0')
+  .action(async (name: string, options: { ref?: string }) => runLibReleaseCommand('push', name, options));
+
+libCmd
+  .command('release')
+  .description("Release a tag of a library's repository as the library's next release (its owner, or a platform admin)")
+  .argument('<name>', 'The library, for example shared')
+  .option('--ref <tag>', 'The version tag, for example v1.2.0')
+  .option('--expect-commit <sha>', 'The commit `lib push` showed; the release is refused if the tag names another')
+  .option('--dry-run', 'Show what would be released and stop')
+  .action(async (name: string, options: { ref?: string; expectCommit?: string; dryRun?: boolean }) => runLibReleaseCommand('release', name, options));
 
 program
   .command('link')
@@ -1496,7 +1754,7 @@ const HELP_GROUPS: ReadonlyArray<readonly [string, readonly string[]]> = [
   ['Chat:', ['chat']],
   ['Build:', ['init', 'skills', 'mcp', 'cron', 'doctor']],
   ['Run:', ['serve', 'daemon', 'acp']],
-  ['Robutler:', ['login', 'logout', 'whoami', 'publish', 'link', 'unlink', 'budget']],
+  ['Robutler:', ['login', 'logout', 'whoami', 'publish', 'link', 'unlink', 'budget', 'files', 'project', 'lib']],
   ['This machine:', ['conversations', 'secrets', 'models', 'sandbox', 'config', 'help']],
 ];
 {
@@ -1510,6 +1768,15 @@ const HELP_GROUPS: ReadonlyArray<readonly [string, readonly string[]]> = [
   // `help [command]` joins the last section rather than a "Commands:" of its own.
   program.commandsGroup(HELP_GROUPS[HELP_GROUPS.length - 1][0]).helpCommand(true);
 }
+// The root help lists a command by its name alone, as the Python CLI does: `files`, where commander would write
+// `files|cas`. The alias still works (`robutler cas ls`), and `robutler files -h` still names it.
+program.configureHelp({
+  subcommandTerm: (cmd) => {
+    const term = new Help().subcommandTerm(cmd);
+    const alias = cmd.aliases()[0];
+    return alias ? term.replace(`${cmd.name()}|${alias}`, cmd.name()) : term;
+  },
+});
 
 /**
  * A FIRST WORD THAT NAMES NO COMMAND IS A MISTYPED COMMAND (2026-09-24).
@@ -1550,4 +1817,10 @@ process.argv = [...process.argv.slice(0, 2), ...hoistGlobalOptions(process.argv.
   }
 }
 
-program.parse();
+// A KEYSTORE CALL THAT STALLED KEEPS THE PROCESS ALIVE: it runs on a libuv worker that cannot be
+// cancelled (`skills/secrets/keychain-ux.ts`, `KEYSTORE_STALL_MS`), so a finished command would otherwise never
+// exit. Only then is the exit forced; a rejected action stays the unhandled rejection it always was.
+void program.parseAsync().then(async () => {
+  const { keystoreStalled } = await import('../skills/secrets/keychain-ux.js');
+  if (keystoreStalled()) process.exit(typeof process.exitCode === 'number' ? process.exitCode : 0);
+});
