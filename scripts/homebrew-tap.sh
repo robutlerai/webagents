@@ -137,19 +137,19 @@ URL="https://registry.npmjs.org/$PACKAGE/-/$PACKAGE-$VERSION.tgz"
 TARBALL="$(mktemp)"
 trap 'rm -f "$TARBALL"' EXIT
 
-# The registry serves a new version's tarball within seconds of `npm publish`
-# returning, not always at once, and this runs straight after it in the
-# release workflow. Two minutes of patience before calling the version
-# unpublished.
+# The registry usually serves a new version's tarball within seconds of
+# `npm publish` returning, but not always: for 0.3.16 it was still 404 after
+# two minutes. This runs straight after the publish in the release workflow,
+# so it waits up to 15 minutes before calling the version unpublished.
 info "Fetching $URL"
 fetched=0
-for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+for attempt in $(seq 1 60); do
     if curl -fsSL -o "$TARBALL" "$URL"; then
         fetched=1
         break
     fi
-    printf '    not there yet (attempt %s of 12)\n' "$attempt"
-    sleep 10
+    printf '    not there yet (attempt %s of 60)\n' "$attempt"
+    sleep 15
 done
 (( fetched )) || die "$PACKAGE $VERSION is not on npm: $URL"
 

@@ -147,18 +147,26 @@ jobs:
         mkdir "$work/sdk" "$work/thin"
         cd "$work/sdk"
         npm init -y > /dev/null
-        # The registry can take a moment to serve a version it has just accepted.
-        for attempt in $(seq 1 30); do
-          if npm view "webagents@$VERSION" version > /dev/null 2>&1; then break; fi
-          sleep 10
-        done
-        npm install "webagents@$VERSION"
+        # The registry can take minutes to serve a version it has just accepted, and `npm view` can see a version
+        # before `npm install` can fetch it: the 0.3.16 release waited on `npm view`, then failed its install with
+        # ETARGET. So the install itself is what is retried, for up to 15 minutes, as publish-python.yml does with pip.
+        install_from_registry() {
+          for attempt in $(seq 1 60); do
+            if npm install --prefer-online --no-audit --no-fund "$@" > "$work/install.log" 2>&1; then return 0; fi
+            echo "not installable yet (attempt $attempt of 60)"
+            sleep 15
+          done
+          cat "$work/install.log"
+          echo "::error::webagents $VERSION could not be installed from the registry after 15 minutes"
+          return 1
+        }
+        install_from_registry "webagents@$VERSION"
         test "$(./node_modules/.bin/robutler --version)" = "$VERSION"
         # And through the thin package, packed as it will be published.
         tarball="$(cd "$GITHUB_WORKSPACE/packages/robutler-npm" && npm pack --silent --pack-destination "$work")"
         cd "$work/thin"
         npm init -y > /dev/null
-        npm install "$work/$tarball"
+        install_from_registry "$work/$tarball"
         test "$(./node_modules/.bin/robutler --version)" = "$VERSION"
         ./node_modules/.bin/robutler app --help > /dev/null
 
