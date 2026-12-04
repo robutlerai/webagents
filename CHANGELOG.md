@@ -9,6 +9,22 @@ most of them are breaking.
 
 ## Unreleased
 
+### Added
+
+- **`robutler project`: publish your own projects** [ts]. `project create`,
+  `push`, `release`, `visibility`, `handle`, `show` and `fork` create a
+  project, copy a folder in as its next version, release that version, make
+  it public, unlisted or private, name it `@you/<handle>`, show a published
+  project, and fork one into a new private project of your own. `push` takes
+  the same folder rules as `robutler app push`. `release`, `visibility` and
+  `handle` need a person signed in with `robutler login`; an API key or an
+  agent's key is refused. `release` also sets the project's cover when
+  `project.json` names one. See `docs/cli/commands.md`, "Published projects".
+  Nothing to change in your code.
+- **`project` is declared in the Python CLI too** [py]. It answers that the
+  command is in the npm package, so both CLIs take the same commands. With
+  `--json` it fails with `Project:NotInPython`.
+
 ### Changed
 
 - **A `--json` failure also prints one line on stderr** [both].
