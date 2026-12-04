@@ -334,6 +334,7 @@ describe('app push', () => {
   it('adds the npm packages widget.json pins before the push, and stops before any file is sent when one is refused', async () => {
     const cwd = appFolder();
     fs.writeFileSync(path.join(cwd, 'app', 'widget.json'), JSON.stringify({ name: 'p', libs: { littlejsengine: 'npm:littlejsengine@1.31.0', shared: 'release/2' } }));
+    fs.writeFileSync(path.join(cwd, 'app', 'main.js'), "import { engineInit } from 'littlejsengine';\n");
     routes['POST /api/libraries/vendor'] = (req) => ({ status: 201, body: { ok: true, status: 'released', root: 'a'.repeat(64), pin: `npm:${(req.body as { spec: string }).spec}` } });
     const draft = fakeDraft();
     const r = await run(['push'], { cwd, openDraft: async () => draft });
@@ -363,15 +364,83 @@ describe('app push', () => {
   it('a dry run lists the pinned packages and adds none', async () => {
     const cwd = appFolder();
     fs.writeFileSync(path.join(cwd, 'app', 'widget.json'), JSON.stringify({ name: 'p', libs: { littlejsengine: 'npm:littlejsengine@1.31.0' } }));
+    fs.writeFileSync(path.join(cwd, 'app', 'main.js'), "import { engineInit } from 'littlejsengine';\n");
     const r = await run(['push', '--dry-run'], { cwd, openDraft: async () => fakeDraft() });
     expect(r.code).toBe(0);
     expect(r.out).toContain('  library littlejsengine@1.31.0 (added before the push if it is not there yet)');
     expect(seen.some((x) => x.url === '/api/libraries/vendor')).toBe(false);
   });
 
+  describe('offers only the libraries the app newly imports', () => {
+    const PINS = { three: 'npm:three@0.170.0', 'lil-gui': 'npm:lil-gui@0.20.0', '@scope/dep': 'npm:@scope/dep@1.0.0' };
+    const readable = (files: Record<string, string>) => {
+      const d = fakeDraft(files);
+      return Object.assign(d, { async read(file: string) { const b = d.files.get(file); if (!b) throw new Error('missing'); return new Uint8Array(b); } });
+    };
+    const vendorOk = () => {
+      routes['POST /api/libraries/vendor'] = (req) => ({ status: 201, body: { ok: true, status: 'exists', root: 'a'.repeat(64), pin: `npm:${(req.body as { spec: string }).spec}` } });
+    };
+    const asked = () => seen.filter((x) => x.url === '/api/libraries/vendor').map((x) => (x.body as { spec: string }).spec);
+
+    it('a push that changes text and imports nothing new adds no library, even with many pins', async () => {
+      const cwd = appFolder();
+      const manifest = JSON.stringify({ name: 'p', libs: PINS });
+      fs.writeFileSync(path.join(cwd, 'app', 'widget.json'), manifest);
+      fs.writeFileSync(path.join(cwd, 'app', 'main.js'), "import * as THREE from 'three';\nimport GUI from 'lil-gui';\n");
+      fs.writeFileSync(path.join(cwd, 'app', 'words.js'), "export const title = 'Find events (edited)';\n");
+      vendorOk();
+      const draft = readable({
+        'widget.json': manifest,
+        'main.js': "import * as THREE from 'three';\nimport GUI from 'lil-gui';\n",
+        'words.js': "export const title = 'Find events';\n",
+        'index.html': '<p>hi</p>',
+        'img/a.png': 'png',
+      });
+      const r = await run(['push'], { cwd, openDraft: async () => draft });
+      expect(r.code).toBe(0);
+      expect(asked()).toEqual([]);
+      expect(draft.files.get('words.js')!.toString()).toContain('(edited)');
+      const dry = await run(['push', '--dry-run'], { cwd, openDraft: async () => readable({ 'widget.json': manifest, 'main.js': "import * as THREE from 'three';\nimport GUI from 'lil-gui';\n" }) });
+      expect(dry.out.some((l) => l.includes('(added before the push'))).toBe(false);
+      expect(dry.out).toContain('  3 pinned libraries are not offered: this push imports nothing new from them');
+    });
+
+    it('a first import in a written file offers that pin, plus the new pins nothing imports (its dependencies)', async () => {
+      const cwd = appFolder();
+      const before = JSON.stringify({ name: 'p', libs: { 'lil-gui': PINS['lil-gui'] } });
+      fs.writeFileSync(path.join(cwd, 'app', 'widget.json'), JSON.stringify({ name: 'p', libs: PINS }));
+      fs.writeFileSync(path.join(cwd, 'app', 'main.js'), "import GUI from 'lil-gui';\n/* import x from 'nope'; */\nconst T = await import('three/addons/x.js');\n");
+      vendorOk();
+      const draft = readable({ 'widget.json': before, 'main.js': "import GUI from 'lil-gui';\n" });
+      const r = await run(['push'], { cwd, openDraft: async () => draft });
+      expect(r.code).toBe(0);
+      expect(asked()).toEqual(['three@0.170.0', '@scope/dep@1.0.0']);
+    });
+
+    it('a pin nobody imports is never offered on its own', async () => {
+      const cwd = appFolder();
+      fs.writeFileSync(path.join(cwd, 'app', 'widget.json'), JSON.stringify({ name: 'p', libs: { three: PINS.three } }));
+      vendorOk();
+      const r = await run(['push'], { cwd, openDraft: async () => readable({}) });
+      expect(r.code).toBe(0);
+      expect(asked()).toEqual([]);
+    });
+
+    it('a version bump of an imported package is offered', async () => {
+      const cwd = appFolder();
+      fs.writeFileSync(path.join(cwd, 'app', 'widget.json'), JSON.stringify({ name: 'p', libs: { three: 'npm:three@0.171.0' } }));
+      fs.writeFileSync(path.join(cwd, 'app', 'main.js'), "import * as THREE from 'three';\n");
+      vendorOk();
+      const draft = readable({ 'widget.json': JSON.stringify({ name: 'p', libs: { three: PINS.three } }), 'main.js': "import * as THREE from 'three';\n" });
+      expect((await run(['push'], { cwd, openDraft: async () => draft })).code).toBe(0);
+      expect(asked()).toEqual(['three@0.171.0']);
+    });
+  });
+
   it('a push refused for a missing declared file adds no library', async () => {
     const cwd = appFolder();
     fs.writeFileSync(path.join(cwd, 'app', 'widget.json'), JSON.stringify({ name: 'p', libs: { littlejsengine: 'npm:littlejsengine@1.31.0' }, tools: [{ name: 'd', _meta: { robutler: { file: 'tools/data.js' } } }] }));
+    fs.writeFileSync(path.join(cwd, 'app', 'main.js'), "import { engineInit } from 'littlejsengine';\n");
     routes['POST /api/libraries/vendor'] = () => ({ status: 201, body: { ok: true, status: 'released' } });
     const draft = fakeDraft({ 'tools/data.js': 'fn' });
     const r = await run(['push'], { cwd, openDraft: async () => draft });

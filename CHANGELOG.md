@@ -7,6 +7,19 @@ or **[rs]** (the Rust crates).
 Entries describe each change in terms of what a developer has to edit, because
 most of them are breaking.
 
+## Unreleased
+
+### Changed
+
+- **`robutler app push` offers only the libraries the app newly imports** [ts].
+  It reads the imports of the app's own scripts and pages and adds a pinned
+  npm package only when a file imports it and the push brings it in (a new or
+  changed pin in `widget.json`, or a first import in a file the push writes).
+  A push that imports nothing new adds no library. `--dry-run` says how many
+  pins it left out. `--no-libs` still skips the step. If a script relied on
+  every pin being added on each push, pin and import the package, or run
+  `robutler lib add <package>@<version>`.
+
 ## python 0.3.13, typescript 0.3.15 (2026-12-03)
 
 ### Added

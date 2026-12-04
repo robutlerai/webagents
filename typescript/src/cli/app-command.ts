@@ -6,8 +6,8 @@
  *   app link <owner/repo> [--branch <b>] [--path <dir>] [--no-follow]
  *                                             connect the app's source repository (finished in the browser)
  *   app push [dir] [--dry-run] [--keep-extra] [--no-libs]
- *                                             add the npm packages widget.json pins, then copy the
- *                                             served files into the app's draft
+ *                                             add the npm packages the app newly imports (pinned in
+ *                                             widget.json), then copy the served files into the app's draft
  *   app status                                the draft, the release and the repository link
  *   app release [--ref <tag>] [--expect-commit <sha>] [--accept-security <hash>] [--dry-run]
  *   app release --ci --ref <tag> --expect-commit <sha>
@@ -59,6 +59,7 @@ import {
   repoSourcePath,
   writeBinding,
 } from './app-api';
+import { SCANNED_FILE_RE, SCAN_MAX_BYTES, importedPackages, libsToOffer } from './app-imports';
 import { addLib, describeLibResult, npmPinsOf, type LibAddResult } from './lib-command';
 import { jsonFailureLine } from './output';
 
@@ -71,7 +72,7 @@ Commands:
   create <name>                 Make a new private app and bind this folder to it
   use <app id>                  Bind this folder to an app that already exists
   link <owner/repo>             Connect the app's source repository (finished in your browser)
-  push [dir]                    Add the npm packages widget.json pins, then copy the served files into the draft
+  push [dir]                    Add the pinned npm packages the app newly imports, then copy the served files into the draft
   status                        Show the draft, the release and the repository link
   release                       Release the draft, or a tag of the linked repository
   hooks run <up|down|post>      Run one of the app's release hooks now
@@ -508,20 +509,23 @@ async function push(ctx: Ctx, words: string[]): Promise<unknown> {
         `Put the file${wouldBreak.length === 1 ? '' : 's'} back (\`robutler files cat ${app.id}:<file>\`), remove ${wouldBreak.length === 1 ? 'it' : 'them'} from widget.json, or push with --keep-extra.`,
       );
     }
-    // The npm packages widget.json pins are added next (portal POST /api/libraries/vendor, the same request as
-    // `robutler lib add`), after the checks above and before any file is written, so the pushed draft's pins resolve.
-    // A refused package stops the push with nothing sent: the app would load without it. `--no-libs` pushes anyway.
-    const libs = ctx.flags.get('--no-libs') === true ? null : await addPinnedLibs(ctx, dir, dryRun);
+    // What the push writes and what it leaves as it is, decided before anything is sent.
     const written: string[] = [];
-    let unchanged = 0;
+    const kept: string[] = [];
     for (const [rel, abs] of local) {
       const bytes = fs.readFileSync(abs);
       const there = remote.get(rel);
-      if (there && there.size === bytes.length && there.sha256 === createHash('sha256').update(bytes).digest('hex')) {
-        unchanged += 1;
-        continue;
-      }
-      written.push(rel);
+      if (there && there.size === bytes.length && there.sha256 === createHash('sha256').update(bytes).digest('hex')) kept.push(rel);
+      else written.push(rel);
+    }
+    const unchanged = kept.length;
+    // The npm packages the app newly needs are added next (portal POST /api/libraries/vendor, the same request as
+    // `robutler lib add`), after the checks above and before any file is written, so the pushed draft's pins resolve.
+    // Only pins the app imports and this push brings in are offered (src/cli/app-imports.ts). A refused package stops
+    // the push with nothing sent: the app would load without it. `--no-libs` pushes anyway.
+    const libs = ctx.flags.get('--no-libs') === true ? null : await addPinnedLibs(ctx, dir, dryRun, { local, written, kept, remote, draft });
+    for (const rel of written) {
+      const bytes = fs.readFileSync(local.get(rel)!);
       if (!dryRun) await draft.write(rel, new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
     }
     if (!dryRun) for (const rel of removed) await draft.delete(rel);
@@ -548,7 +552,56 @@ async function push(ctx: Ctx, words: string[]): Promise<unknown> {
   }
 }
 
-async function addPinnedLibs(ctx: Ctx, dir: string, dryRun: boolean): Promise<LibAddResult[]> {
+interface PushPlan {
+  local: Map<string, string>;
+  written: readonly string[];
+  kept: readonly string[];
+  remote: Map<string, { size?: number; sha256?: string }>;
+  draft: DraftHandle;
+}
+
+/** The packages imported by the scanned files among `rels` (src/cli/app-imports.ts). */
+function packagesImportedBy(rels: readonly string[], local: Map<string, string>): Set<string> {
+  const out = new Set<string>();
+  for (const rel of rels) {
+    if (!SCANNED_FILE_RE.test(rel)) continue;
+    const abs = local.get(rel);
+    if (!abs || fs.statSync(abs).size > SCAN_MAX_BYTES) continue;
+    for (const pkg of importedPackages(fs.readFileSync(abs, 'utf-8'))) out.add(pkg);
+  }
+  return out;
+}
+
+/**
+ * The packages the draft's own copies of the rewritten files import (read from the draft, scanned files only). A file
+ * that cannot be read counts as importing nothing, which can only make a pin look new, never hide one.
+ */
+async function packagesImportedByDraftCopies(plan: PushPlan): Promise<Set<string>> {
+  const out = new Set<string>();
+  if (!plan.draft.read) return out;
+  for (const rel of plan.written) {
+    const there = plan.remote.get(rel);
+    if (!there || !SCANNED_FILE_RE.test(rel) || (there.size ?? 0) > SCAN_MAX_BYTES) continue;
+    try {
+      for (const pkg of importedPackages(Buffer.from(await plan.draft.read(rel)).toString('utf-8'))) out.add(pkg);
+    } catch {
+      // Unreadable: nothing known about it.
+    }
+  }
+  return out;
+}
+
+/** The npm pins of the draft's widget.json before this push; null when the draft has none or it cannot be read. */
+async function draftNpmPins(plan: PushPlan): Promise<string[] | null> {
+  if (!plan.remote.has('widget.json') || !plan.draft.read) return null;
+  try {
+    return npmPinsOf(JSON.parse(Buffer.from(await plan.draft.read('widget.json')).toString('utf-8'))).specs;
+  } catch {
+    return null;
+  }
+}
+
+async function addPinnedLibs(ctx: Ctx, dir: string, dryRun: boolean, plan: PushPlan): Promise<LibAddResult[]> {
   let manifest: unknown;
   try {
     manifest = JSON.parse(fs.readFileSync(path.join(dir, 'widget.json'), 'utf-8'));
@@ -556,12 +609,22 @@ async function addPinnedLibs(ctx: Ctx, dir: string, dryRun: boolean): Promise<Li
     // An unreadable widget.json is the portal's to refuse on the push; nothing to add from it here.
     return [];
   }
-  const { specs } = npmPinsOf(manifest);
-  if (!specs.length) return [];
+  const { specs: pins } = npmPinsOf(manifest);
+  if (!pins.length) return [];
+  const { offer: specs, skipped } = libsToOffer({
+    pins,
+    draftPins: await draftNpmPins(plan),
+    importedByWritten: packagesImportedBy(plan.written, plan.local),
+    importedBefore: new Set([...packagesImportedBy(plan.kept, plan.local), ...(await packagesImportedByDraftCopies(plan))]),
+  });
   if (dryRun) {
     for (const s of specs) ctx.say(`  library ${s} (added before the push if it is not there yet)`);
+    if (skipped.length) {
+      ctx.say(`  ${skipped.length} pinned ${skipped.length === 1 ? 'library is' : 'libraries are'} not offered: this push imports nothing new from ${skipped.length === 1 ? 'it' : 'them'}`);
+    }
     return [];
   }
+  if (!specs.length) return [];
   const results: LibAddResult[] = [];
   for (const s of specs) {
     const r = await addLib((url, init) => (ctx.deps.fetch ?? fetch)(url, init), ctx.deps.baseUrl, ctx.deps.token, s);
