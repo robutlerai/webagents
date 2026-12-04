@@ -7,7 +7,7 @@ or **[rs]** (the Rust crates).
 Entries describe each change in terms of what a developer has to edit, because
 most of them are breaking.
 
-## Unreleased
+## python 0.3.13, typescript 0.3.15 (2026-12-03)
 
 ### Added
 
