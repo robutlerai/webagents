@@ -131,7 +131,8 @@ These apply to the first release of a version only; a version that is already ad
 
 ```bash
 robutler project create "Aid drone" --handle aid-drone   # a project you own, private, named @you/aid-drone
-robutler project push ./tree --project @me/aid-drone     # copy a folder in as the next version (--dry-run, -m <message>)
+robutler project push ./tree --project @me/aid-drone     # copy a folder in as the next version (--dry-run, -m <message>, --force)
+robutler project pull ./tree --project @me/aid-drone     # bring the current version into the folder, merged with your edits (--dry-run, --take mine|theirs)
 robutler project release --project @me/aid-drone --note "first"   # the current version becomes release 1
 robutler project visibility public --project @me/aid-drone        # or unlisted (anyone with the link), or private
 robutler project handle aid-drone --project <id>                  # name an existing project
@@ -144,6 +145,8 @@ A published project is a project you created, released at least once, and readab
 `release`, `visibility` and `handle` are for the person who created the project, signed in with `robutler login`; an API key, an agent's key and an agent account are refused. `visibility public` and `visibility unlisted` print the project's name and how many files it holds, then ask; without a terminal they need `--yes`. A project inside a folder that other people can see or reach cannot be made public or unlisted: move it out first. `private` closes every public or unlisted link to the project; if a folder it sits in is itself public, the project can still be read through that folder, and `visibility` says so. A handle is unique among your own projects (`handle_taken` otherwise).
 
 `release` also sets the project's cover when `project.json` at the top of the project names one, as `"cover": "<path in the project>"` (a PNG, JPEG or WebP image of at most 2 MB). A cover you chose yourself on the project's page is kept. A missing or unusable cover never stops a release: `release` prints a note saying why it was not used.
+
+`pull` and `push` keep a folder and its project in step. Both leave `.robutler/project.json` in the folder, which records the project and the version the folder was last in step with; it is never sent as a project file, and in such a folder `--project` can be left out. `push` sends only what you changed since that version. When the project has changed in the meantime, `push` refuses, names both versions and sends nothing: run `pull`, then push again. `pull` merges by file: a file only the project changed is taken, a file only you changed is kept, and a file both changed differently is a conflict. Conflicts are listed by path and nothing in the folder changes until you choose, with `--take mine` or `--take theirs`, for all of them. A folder that has never been in step with a project can fill an empty one; onto a project that already holds other files it is refused. `--force` skips these checks and makes the project match the folder.
 
 `fork` makes a new, private project of yours that starts as a published project's newest release: nothing is copied, and the published project is never changed. Name it with `--name` (the handle is used otherwise). Like publishing, it needs a person signed in with `robutler login`.
 

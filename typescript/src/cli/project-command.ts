@@ -3,8 +3,10 @@
  * version of it by a stable name.
  *
  *   project create <name> [--handle <slug>]            a new project you own; prints its id
- *   project push [<dir>] --project <id|@me/slug> [--dry-run] [-m <message>]
+ *   project push [<dir>] --project <id|@me/slug> [--dry-run] [-m <message>] [--force]
  *                                                      copy a folder into the project as its next version
+ *   project pull [<dir>] --project <id|@me/slug> [--dry-run] [--take <mine|theirs>]
+ *                                                      bring the project's current version into a folder, merged with your edits
  *   project release --project <id|@me/slug> [--note <text>]
  *                                                      the current version becomes the next release
  *   project visibility <public|unlisted|private> --project <id|@me/slug> [--yes]
@@ -25,6 +27,21 @@
  *    project by accident.
  *  - A PUSH IS FILES ONLY. The same upload as `robutler app push`, without anything app-specific: no manifest, no
  *    libraries, no draft name. Symbolic links are refused; at most 5000 files and 256 MB per push.
+ *
+ * A FOLDER AND ITS PROJECT STAY IN STEP BY A BASE, AND A PUSH NEVER OVERWRITES WHAT IT HAS NOT SEEN. `pull` and `push` both
+ * leave `.robutler/project.json` in the folder: the project's id, the version the folder was last in step with (the base)
+ * and that version's files by hash. `.robutler` is never sent as a project file. Without the check, a push after someone
+ * else's edit would replace their work without a word.
+ *  - `push` sends only what the folder changed against the base. When the project is no longer at the base it refuses
+ *    (`moved_head`), names both versions and says the fix: pull, then push. A folder with no base may fill an empty project
+ *    or one that already holds the same files; onto anything else it refuses (`no_base`). `--force` skips the check,
+ *    by name: the project is made to match the folder.
+ *  - `pull` is a three-way merge by file, the base against the folder and the project: a file only the project changed is
+ *    taken, a file only you changed is kept, and a file both changed differently is a conflict. A conflict is reported by
+ *    path and nothing in the folder changes; `--take mine` or `--take theirs` settles every conflicting file one way, by
+ *    your word. Nothing is merged inside a file.
+ *  - What `pull` writes is checked first: a path the project names that a folder cannot safely hold (a `..`, a backslash,
+ *    a `.git` or `.robutler` segment) is never written and is said by name, and every file is checked against its hash.
  *
  * A FORK COPIES NOTHING. `fork` makes a new, empty project of yours, then asks the portal to start it from the published
  * release (the same files, stored once for everyone); the source is never changed, and your copy is private until you
@@ -48,6 +65,7 @@ import { jsonFailureLine } from './output';
 export interface ProjectHandle {
   head: string | null;
   list(path?: string): Promise<Array<{ name: string; type: string; size?: number; sha256?: string }>>;
+  read(path: string): Promise<Uint8Array>;
   write(path: string, data: Uint8Array): Promise<unknown>;
   delete(path: string): Promise<void>;
   commit(message?: string | null): Promise<string>;
@@ -61,6 +79,7 @@ Usage:
 Commands:
   create <name>                 Make a new project you own and print its id
   push [dir]                    Copy a folder into the project as its next version
+  pull [dir]                    Bring the project's current version into a folder, merged with your edits
   release                       Make the project's current version its next release
   visibility <level>            public, unlisted (anyone with the link) or private
   handle <slug>                 Name the project @you/<slug>
@@ -70,7 +89,9 @@ Commands:
 Options:
       --project <id|@me/slug>   The project to act on (or ROBUTLER_PROJECT_ID)
       --handle <slug>           create: also name it @you/<slug>
-      --dry-run                 push: say what would change and send nothing
+      --dry-run                 push, pull: say what would change and change nothing
+      --force                   push: make the project match the folder, whatever changed in it since
+      --take <mine|theirs>      pull: for files changed both here and in the project, keep yours or take the project's
   -m, --message <text>          push: the version's message
       --note <text>             release: the release's note
       --yes                     visibility: do not ask (needed without a terminal for public and unlisted)
@@ -81,6 +102,8 @@ export interface ProjectOptions {
   project?: string;
   handle?: string;
   dryRun?: boolean;
+  force?: boolean;
+  take?: string;
   message?: string;
   note?: string;
   yes?: boolean;
@@ -166,6 +189,8 @@ async function dispatch(ctx: Ctx, command: string, args: string[]): Promise<unkn
       return create(ctx, args);
     case 'push':
       return push(ctx, args);
+    case 'pull':
+      return pull(ctx, args);
     case 'release':
       return release(ctx, args);
     case 'visibility':
@@ -208,8 +233,9 @@ async function ownRow(ctx: Ctx, id: string): Promise<OwnRow> {
  * `--project` (or ROBUTLER_PROJECT_ID) as one of YOUR projects: an id, or `@me/<slug>` / `@<your name>/<slug>`, found
  * among your own projects (the newest few hundred) by the handle stored on each.
  */
-async function ownProject(ctx: Ctx): Promise<OwnRow> {
-  const raw = (ctx.opts.project ?? ctx.deps.env.ROBUTLER_PROJECT_ID ?? '').trim();
+async function ownProject(ctx: Ctx, synced?: string | null): Promise<OwnRow> {
+  // `synced`: the project a folder's own record names, for a push or a pull in a folder that was pulled before.
+  const raw = (ctx.opts.project ?? ctx.deps.env.ROBUTLER_PROJECT_ID ?? synced ?? '').trim();
   if (!raw) throw usage('Name the project: --project <id> or --project @me/<handle>.');
   requireSignIn(ctx);
   if (UUID.test(raw)) return ownRow(ctx, raw.toLowerCase());
@@ -290,35 +316,140 @@ async function walkRemote(draft: ProjectHandle, at = '', found = new Map<string,
   return found;
 }
 
+// The folder's own record of the project it is in step with. Never a project file (PUSH_SKIP holds `.robutler`).
+const SYNC_DIR = '.robutler';
+const SYNC_FILE = 'project.json';
+const SYNC_KIND = 'robutler.project-sync/1';
+const SHA = /^[0-9a-f]{64}$/;
+
+export interface SyncRecord {
+  project: string;
+  /** The version (root) the folder was last in step with; null for a project that had none. */
+  base: string | null;
+  /** That version's files, path to sha256. */
+  files: Record<string, string>;
+}
+
+/** A path a folder can safely hold: plain segments, none of them `.`, `..` or a name a push skips. */
+export function safeProjectPath(rel: string): boolean {
+  if (typeof rel !== 'string' || !rel || rel.length > 1024 || /[\\\u0000-\u001f]/.test(rel) || rel.startsWith('/')) return false;
+  return rel.split('/').every((seg) => seg !== '' && seg !== '.' && seg !== '..' && !PUSH_SKIP.has(seg));
+}
+
+/** `.robutler/project.json` of `dir`, or null when the folder has none. A record that does not read is an error, never a quiet "no base". */
+export function readSyncRecord(dir: string): SyncRecord | null {
+  const file = path.join(dir, SYNC_DIR, SYNC_FILE);
+  let raw: string;
+  try {
+    if (fs.lstatSync(path.join(dir, SYNC_DIR)).isSymbolicLink() || fs.lstatSync(file).isSymbolicLink()) throw new AppCliError('bad_sync_record', `${SYNC_DIR}/${SYNC_FILE} is a symbolic link.`, `Remove ${SYNC_DIR} and pull again.`);
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error instanceof AppCliError) throw error;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT' || (error as NodeJS.ErrnoException).code === 'ENOTDIR') return null;
+    throw error;
+  }
+  const bad = () => new AppCliError('bad_sync_record', `${SYNC_DIR}/${SYNC_FILE} does not read as this folder's record of its project.`, `Remove ${SYNC_DIR} and run \`robutler project pull\` again.`);
+  let v: Record<string, unknown>;
+  try {
+    v = record(JSON.parse(raw));
+  } catch {
+    throw bad();
+  }
+  const files = record(v.files);
+  if (v.kind !== SYNC_KIND || typeof v.project !== 'string' || !UUID.test(v.project) || !(v.base === null || (typeof v.base === 'string' && SHA.test(v.base)))) throw bad();
+  const out: Record<string, string> = {};
+  for (const [rel, sha] of Object.entries(files)) {
+    if (!safeProjectPath(rel) || typeof sha !== 'string' || !SHA.test(sha)) throw bad();
+    out[rel] = sha;
+  }
+  return { project: v.project.toLowerCase(), base: v.base as string | null, files: out };
+}
+
+function writeSyncRecord(dir: string, rec: SyncRecord): void {
+  const at = path.join(dir, SYNC_DIR);
+  fs.mkdirSync(at, { recursive: true });
+  if (fs.lstatSync(at).isSymbolicLink()) throw new AppCliError('bad_sync_record', `${SYNC_DIR} is a symbolic link.`);
+  const sorted: Record<string, string> = {};
+  for (const rel of Object.keys(rec.files).sort()) sorted[rel] = rec.files[rel];
+  const tmp = path.join(at, `${SYNC_FILE}.tmp`);
+  fs.writeFileSync(tmp, `${JSON.stringify({ kind: SYNC_KIND, project: rec.project, base: rec.base, files: sorted }, null, 2)}\n`);
+  fs.renameSync(tmp, path.join(at, SYNC_FILE));
+}
+
+const sha256Hex = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
+const short = (root: string | null): string => (root ? root.slice(0, 12) : 'no version');
+
 async function push(ctx: Ctx, args: string[]): Promise<unknown> {
   if (args.length > 1) throw usage('Usage: robutler project push [dir] --project <id|@me/slug>');
   const dir = path.resolve(ctx.deps.cwd, args[0] ?? '.');
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new AppCliError('no_folder', `${dir} is not a folder.`);
-  const project = await ownProject(ctx);
+  const force = ctx.opts.force === true;
+  const dryRun = ctx.opts.dryRun === true;
+  let rec = readSyncRecord(dir);
+  const project = await ownProject(ctx, rec?.project);
+  if (rec && rec.project !== project.id) {
+    if (!force) throw new AppCliError('other_project', `This folder was last in step with another project (${rec.project}), not ${clean(project.name, 120)}.`, 'Push it from a folder of its own, or add --force to make this project match the folder.');
+    rec = null;
+  }
   const local = walkProjectFolder(dir);
   let total = 0;
   for (const abs of local.values()) total += fs.statSync(abs).size;
   if (total > PUSH_MAX_BYTES) throw new AppCliError('too_large', `The folder holds ${Math.round(total / 1048576)} MB; a push takes at most ${PUSH_MAX_BYTES / 1048576} MB.`);
-  const dryRun = ctx.opts.dryRun === true;
   const draft = await ctx.deps.openDraft(project.id);
+  const head = draft.head ?? null;
+  // THE BASE CHECK. The folder knows one version of the project; anything the project gained since is not in the folder,
+  // and a push must not remove it. Asked before a single byte is read for sending.
+  if (!force && rec && head !== rec.base) {
+    throw new AppCliError(
+      'moved_head',
+      `${clean(project.name, 120)} changed since this folder was last in step with it: the project is at ${short(head)} (${head ?? 'no version'}), the folder is based on ${short(rec.base)} (${rec.base ?? 'no version'}). Nothing was sent.`,
+      'Run `robutler project pull` to merge what changed into the folder, then push again.',
+    );
+  }
   const remote = await walkRemote(draft);
-  const removed = [...remote.keys()].filter((rel) => !local.has(rel));
+  const based = !force && rec ? rec.files : null;
   const written: string[] = [];
+  const hashes: Record<string, string> = {};
+  const staged: Array<{ rel: string; bytes: Buffer }> = [];
   let unchanged = 0;
   for (const [rel, abs] of local) {
     const bytes = fs.readFileSync(abs);
+    const sha = sha256Hex(bytes);
+    hashes[rel] = sha;
     const there = remote.get(rel);
-    if (there && there.size === bytes.length && there.sha256 === createHash('sha256').update(bytes).digest('hex')) {
+    // With a base, a file is sent when the FOLDER changed it; without one (an empty project, or --force), when it differs.
+    const same = based ? based[rel] === sha || (there !== undefined && there.sha256 === sha) : there !== undefined && there.size === bytes.length && there.sha256 === sha;
+    if (same) {
       unchanged += 1;
       continue;
     }
     written.push(rel);
-    if (!dryRun) await draft.write(rel, new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+    if (!dryRun) staged.push({ rel, bytes });
   }
-  if (!dryRun) for (const rel of removed) await draft.delete(rel);
+  // With a base, only what the folder once held and no longer does is removed; without one, the project matches the folder.
+  const removed = (based ? Object.keys(based) : [...remote.keys()]).filter((rel) => !local.has(rel) && remote.has(rel));
   const changed = written.length + removed.length > 0;
+  if (!force && !rec && changed && remote.size > 0) {
+    throw new AppCliError(
+      'no_base',
+      `${clean(project.name, 120)} already holds ${remote.size} file${remote.size === 1 ? '' : 's'}, and this folder has never been in step with it, so a push could replace work that is not in the folder. Nothing was sent.`,
+      'Run `robutler project pull` here first, or add --force to make the project match this folder.',
+    );
+  }
+  if (!dryRun) {
+    for (const { rel, bytes } of staged) await draft.write(rel, new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+    for (const rel of removed) await draft.delete(rel);
+  }
   const message = typeof ctx.opts.message === 'string' && ctx.opts.message.trim() ? ctx.opts.message.trim().slice(0, 2000) : null;
-  const head = dryRun || !changed ? draft.head : await draft.commit(message);
+  const next = dryRun || !changed ? head : await draft.commit(message);
+  if (!dryRun) {
+    // The folder is now in step with what it sent. A record that cannot be written does not undo the push: it is said.
+    try {
+      writeSyncRecord(dir, { project: project.id, base: next, files: hashes });
+    } catch (error) {
+      ctx.deps.err(`Note: the push is done, but ${SYNC_DIR}/${SYNC_FILE} could not be written (${clean((error as Error)?.message, 160)}). Run \`robutler project pull\` before the next push.`);
+    }
+  }
   if (dryRun) {
     for (const rel of written) ctx.say(`  write   ${clean(rel, 300)}`);
     for (const rel of removed) ctx.say(`  remove  ${clean(rel, 300)}`);
@@ -327,9 +458,123 @@ async function push(ctx: Ctx, args: string[]): Promise<unknown> {
     ctx.say(`${clean(project.name, 120)} already holds these ${unchanged} files. Nothing was sent.`);
   } else {
     ctx.say(`Pushed to ${clean(project.name, 120)}: ${written.length} written, ${removed.length} removed, ${unchanged} unchanged.`);
-    ctx.say(`Version: ${text(head, 64)}. Nothing is released; \`robutler project release\` does that.`);
+    ctx.say(`Version: ${text(next, 64)}. Nothing is released; \`robutler project release\` does that.`);
   }
-  return { project: project.id, dryRun, written, removed, unchanged, head: text(head, 64) || null };
+  return { project: project.id, dryRun, written, removed, unchanged, head: text(next, 64) || null, base: rec ? rec.base : null, forced: force };
+}
+
+// ---------------------------------------------------------------------------
+// pull
+// ---------------------------------------------------------------------------
+
+const TAKES = ['mine', 'theirs'] as const;
+
+async function pull(ctx: Ctx, args: string[]): Promise<unknown> {
+  if (args.length > 1) throw usage('Usage: robutler project pull [dir] --project <id|@me/slug> [--take <mine|theirs>]');
+  const take = ctx.opts.take;
+  if (take !== undefined && !(TAKES as readonly string[]).includes(take)) throw usage('--take is mine (keep your files) or theirs (take the project\'s).');
+  const dir = path.resolve(ctx.deps.cwd, args[0] ?? '.');
+  const exists = fs.existsSync(dir);
+  if (exists && !fs.statSync(dir).isDirectory()) throw new AppCliError('no_folder', `${dir} is not a folder.`);
+  const dryRun = ctx.opts.dryRun === true;
+  const rec = exists ? readSyncRecord(dir) : null;
+  const project = await ownProject(ctx, rec?.project);
+  if (rec && rec.project !== project.id) throw new AppCliError('other_project', `This folder was last in step with another project (${rec.project}), not ${clean(project.name, 120)}.`, 'Pull it into a folder of its own.');
+  // The folder is read whole first: a symbolic link anywhere in it is refused here, so nothing below writes through one.
+  const local = exists ? walkProjectFolder(dir) : new Map<string, string>();
+  const mine = new Map<string, string>();
+  for (const [rel, abs] of local) mine.set(rel, sha256Hex(fs.readFileSync(abs)));
+  const draft = await ctx.deps.openDraft(project.id);
+  const head = draft.head ?? null;
+  const listed = await walkRemote(draft);
+  const theirs = new Map<string, string>();
+  const unsafe: string[] = [];
+  for (const [rel, entry] of listed) {
+    if (!safeProjectPath(rel)) unsafe.push(rel);
+    else theirs.set(rel, typeof entry.sha256 === 'string' && SHA.test(entry.sha256) ? entry.sha256 : `unlisted:${rel}`);
+  }
+  const base = rec ? rec.files : {};
+  // THREE WAYS, BY FILE: the base, the folder, the project. undefined is "no such file" on that side.
+  const write: string[] = [];
+  const remove: string[] = [];
+  const kept: string[] = [];
+  const conflicts: string[] = [];
+  for (const rel of [...new Set([...Object.keys(base), ...mine.keys(), ...theirs.keys()])].sort()) {
+    const b = base[rel];
+    const l = mine.get(rel);
+    const r = theirs.get(rel);
+    if (l === r) continue;
+    let theirsWins: boolean;
+    if (l === b) theirsWins = true;
+    else if (r === b) theirsWins = false;
+    else {
+      conflicts.push(rel);
+      if (!take) continue;
+      theirsWins = take === 'theirs';
+    }
+    if (!theirsWins) kept.push(rel);
+    else if (r === undefined) remove.push(rel);
+    else write.push(rel);
+  }
+  if (conflicts.length && !take) {
+    const names = conflicts.slice(0, 20).map((rel) => clean(rel, 200)).join(', ');
+    throw new AppCliError(
+      'conflict',
+      `${conflicts.length} file${conflicts.length === 1 ? '' : 's'} changed both in this folder and in ${clean(project.name, 120)}: ${names}${conflicts.length > 20 ? `, and ${conflicts.length - 20} more` : ''}. Nothing in the folder was changed.`,
+      'Keep your files with `robutler project pull --take mine`, or take the project\'s with `--take theirs`.',
+    );
+  }
+  // A file where the other side needs a folder (or the reverse) cannot be merged by file: said by both names, nothing changed.
+  const after = new Set([...mine.keys()].filter((rel) => !remove.includes(rel)));
+  for (const rel of write) after.add(rel);
+  for (const rel of after) {
+    const segs = rel.split('/');
+    for (let i = 1; i < segs.length; i++) {
+      const up = segs.slice(0, i).join('/');
+      if (after.has(up)) throw new AppCliError('path_clash', `${clean(up, 200)} is a file on one side and a folder on the other (${clean(rel, 200)}). Nothing in the folder was changed.`, 'Rename or remove one of them, then pull again.');
+    }
+  }
+  const files: Record<string, string> = {};
+  for (const [rel, sha] of theirs) if (SHA.test(sha)) files[rel] = sha;
+  if (!dryRun) {
+    fs.mkdirSync(dir, { recursive: true });
+    for (const rel of remove) {
+      fs.rmSync(path.join(dir, rel), { force: true });
+      // An emptied folder goes with its last file; the first one that still holds something stops the walk.
+      for (let up = path.dirname(rel); up && up !== '.'; up = path.dirname(up)) {
+        try {
+          fs.rmdirSync(path.join(dir, up));
+        } catch {
+          break;
+        }
+      }
+    }
+    for (const rel of write) {
+      const bytes = await draft.read(rel);
+      const sha = sha256Hex(bytes);
+      const want = theirs.get(rel);
+      if (want && SHA.test(want) && want !== sha) throw new AppCliError('hash_mismatch', `${clean(rel, 200)} did not arrive as the file the project lists. The folder is partly updated; its record is unchanged.`, 'Run `robutler project pull` again.');
+      files[rel] = sha;
+      const abs = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, bytes);
+    }
+    writeSyncRecord(dir, { project: project.id, base: head, files });
+  }
+  for (const rel of unsafe) ctx.deps.err(`Note: not written, because a folder cannot safely hold this path: ${clean(rel, 300)}`);
+  if (dryRun) {
+    for (const rel of write) ctx.say(`  write   ${clean(rel, 300)}`);
+    for (const rel of remove) ctx.say(`  remove  ${clean(rel, 300)}`);
+    for (const rel of kept) ctx.say(`  keep    ${clean(rel, 300)} (yours)`);
+    ctx.say(`Would write ${write.length} and remove ${remove.length}, keeping ${kept.length} of yours. Nothing was changed.`);
+  } else if (!write.length && !remove.length) {
+    ctx.say(`${dir} is in step with ${clean(project.name, 120)} at ${short(head)}${kept.length ? `, with ${kept.length} change${kept.length === 1 ? '' : 's'} of yours to push` : ''}.`);
+  } else {
+    ctx.say(`Pulled ${clean(project.name, 120)} into ${dir}: ${write.length} written, ${remove.length} removed, ${kept.length} of yours kept.`);
+    ctx.say(`Version: ${text(head, 64) || 'none'}.${kept.length ? ' `robutler project push` sends yours.' : ''}`);
+  }
+  if (conflicts.length) ctx.say(`${conflicts.length} file${conflicts.length === 1 ? '' : 's'} changed on both sides; ${take === 'theirs' ? "the project's were taken" : 'yours were kept'}: ${conflicts.slice(0, 20).map((rel) => clean(rel, 200)).join(', ')}`);
+  return { project: project.id, dir, dryRun, written: write, removed: remove, kept, conflicts, take: take ?? null, unsafe, head: text(head, 64) || null, base: rec ? rec.base : null };
 }
 
 // ---------------------------------------------------------------------------

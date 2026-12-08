@@ -8,6 +8,11 @@
  * finds your own project with ONE question (the owner lookup, not a paged listing); `show @owner/slug` reads the public
  * resolver; `fork` resolves, makes a new project and forks the release into it, and is a person's act too; `release`
  * prints the portal's warnings (the cover).
+ *
+ * A folder and its project stay in step by a base (`.robutler/project.json`): a push onto a project that moved is refused
+ * and names both versions; a folder with no base cannot replace files it never saw; `pull` records the base, merges by
+ * file, reports a conflict by path and changes nothing until `--take` says which side; pull then push succeeds and
+ * removes nothing the folder never held.
  */
 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -79,12 +84,17 @@ function localFolder(files: Record<string, string>): string {
   return dir;
 }
 
-function fakeDraft(files: Record<string, string> = {}): ProjectHandle & { files: Map<string, Buffer>; messages: Array<string | null | undefined> } {
+function fakeDraft(files: Record<string, string> = {}, head: string | null = HEAD): ProjectHandle & { files: Map<string, Buffer>; messages: Array<string | null | undefined> } {
   const store = new Map(Object.entries(files).map(([k, v]) => [k, Buffer.from(v)]));
   return {
     files: store,
     messages: [],
-    head: HEAD as string | null,
+    head,
+    async read(p) {
+      const bytes = store.get(p);
+      if (!bytes) throw new Error(`no ${p}`);
+      return new Uint8Array(bytes);
+    },
     async list(at = '') {
       const prefix = at ? `${at}/` : '';
       const names = new Map<string, { name: string; type: string; size?: number; sha256?: string }>();
@@ -105,7 +115,8 @@ function fakeDraft(files: Record<string, string> = {}): ProjectHandle & { files:
     },
     async commit(message) {
       this.messages.push(message);
-      return 'b'.repeat(64);
+      this.head = 'b'.repeat(64);
+      return this.head;
     },
   };
 }
@@ -139,6 +150,15 @@ async function run(command: string, args: string[] = [], options: ProjectOptions
   return { code, out, err, all: [...out, ...err].join('\n') };
 }
 
+const sha = (body: string): string => createHash('sha256').update(body).digest('hex');
+function writeSync(dir: string, rec: { project: string; base: string | null; files: Record<string, string> }): void {
+  fs.mkdirSync(path.join(dir, '.robutler'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '.robutler', 'project.json'), JSON.stringify({ kind: 'robutler.project-sync/1', ...rec }));
+}
+function syncOf(dir: string): { kind: string; project: string; base: string | null; files: Record<string, string> } {
+  return JSON.parse(fs.readFileSync(path.join(dir, '.robutler', 'project.json'), 'utf8'));
+}
+
 const me = (accountType = 'human') => () => ({ status: 200, body: { user: { username: 'ada', accountType } } });
 const ownRow = (slug: string | null = 'demo') => () => ({ status: 200, body: { items: [{ id: P, displayName: 'Aid drone', createdAt: '2026-12-01T00:00:00Z', metadata: slug ? { projectSlug: slug } : {} }] } });
 const writes = () => seen.filter((s) => s.method !== 'GET');
@@ -169,11 +189,75 @@ describe('project push', () => {
     routes = { 'GET /api/content': ownRow() };
     const draft = fakeDraft({ 'same.txt': 'same', 'old.txt': 'gone' });
     const dir = localFolder({ 'same.txt': 'same', 'cells/a.json': '{"a":1}', '.git/HEAD': 'x' });
-    const r = await run('push', [dir], { project: P, message: 'first' }, { openDraft: async () => draft });
+    // --force: this folder was never in step with the project, and the push is meant to make the project match it.
+    const r = await run('push', [dir], { project: P, message: 'first', force: true }, { openDraft: async () => draft });
     expect(r.code).toBe(0);
     expect([...draft.files.keys()].sort()).toEqual(['cells/a.json', 'same.txt']);
     expect(draft.messages).toEqual(['first']);
     expect(r.all).toContain('1 written, 1 removed, 1 unchanged');
+    // The folder now records the version it sent, and the record is never a project file.
+    expect(syncOf(dir)).toMatchObject({ kind: 'robutler.project-sync/1', project: P, base: 'b'.repeat(64) });
+    expect(Object.keys(syncOf(dir).files).sort()).toEqual(['cells/a.json', 'same.txt']);
+    expect([...draft.files.keys()].some((k) => k.startsWith('.robutler'))).toBe(false);
+  });
+  it('a folder with no base fills an empty project, and is refused onto files it never saw (no_base)', async () => {
+    routes = { 'GET /api/content': ownRow() };
+    const empty = fakeDraft({}, null);
+    const first = await run('push', [localFolder({ 'a.txt': 'a' })], { project: P }, { openDraft: async () => empty });
+    expect(first.code).toBe(0);
+    expect([...empty.files.keys()]).toEqual(['a.txt']);
+    const held = fakeDraft({ 'theirs.txt': 'kept' });
+    const dir = localFolder({ 'a.txt': 'a' });
+    const r = await run('push', [dir], { project: P }, { openDraft: async () => held }, true);
+    expect(r.code).not.toBe(0);
+    expect(JSON.parse(r.out.join('\n')).error.code).toBe('no_base');
+    expect(r.all).toContain('project pull');
+    expect([...held.files.keys()]).toEqual(['theirs.txt']);
+    expect(held.messages).toEqual([]);
+    expect(fs.existsSync(path.join(dir, '.robutler'))).toBe(false);
+  });
+  it('REFUSES a push when the project moved since the folder was last in step: both versions named, nothing sent', async () => {
+    routes = { 'GET /api/content': ownRow() };
+    const dir = localFolder({ 'a.txt': 'mine' });
+    const BASE = 'c'.repeat(64);
+    writeSync(dir, { project: P, base: BASE, files: { 'a.txt': sha('old') } });
+    const moved = fakeDraft({ 'a.txt': 'old', 'colleague.txt': 'their work' }, HEAD);
+    const r = await run('push', [dir], {}, { openDraft: async () => moved }, true);
+    expect(r.code).not.toBe(0);
+    const e = JSON.parse(r.out.join('\n')).error;
+    expect(e.code).toBe('moved_head');
+    expect(e.message).toContain(HEAD);
+    expect(e.message).toContain(BASE);
+    expect(e.fix).toContain('robutler project pull');
+    expect(moved.files.get('a.txt')?.toString()).toBe('old');
+    expect(moved.files.has('colleague.txt')).toBe(true);
+    expect(moved.messages).toEqual([]);
+    expect(syncOf(dir).base).toBe(BASE);
+    // A dry run is refused the same way: it would not have been sent.
+    expect((await run('push', [dir], { dryRun: true }, { openDraft: async () => moved })).code).not.toBe(0);
+  });
+  it('with a base, sends only what the folder changed and removes only what the folder once held', async () => {
+    routes = { 'GET /api/content': ownRow() };
+    const dir = localFolder({ 'a.txt': 'edited', 'new.txt': 'n' });
+    writeSync(dir, { project: P, base: HEAD, files: { 'a.txt': sha('a'), 'gone.txt': sha('g') } });
+    // never.txt is in the project and was never in the folder's base (a merge the server made): it is not removed.
+    const draft = fakeDraft({ 'a.txt': 'a', 'gone.txt': 'g', 'never.txt': 'x' }, HEAD);
+    const r = await run('push', [dir], {}, { openDraft: async () => draft });
+    expect(r.code).toBe(0);
+    expect([...draft.files.keys()].sort()).toEqual(['a.txt', 'never.txt', 'new.txt']);
+    expect(draft.files.get('a.txt')?.toString()).toBe('edited');
+    expect(r.all).toContain('2 written, 1 removed');
+    expect(syncOf(dir).base).toBe('b'.repeat(64));
+  });
+  it('refuses a folder whose record names another project, and a record that does not read', async () => {
+    routes = { 'GET /api/content': ownRow() };
+    const dir = localFolder({ 'a.txt': 'a' });
+    writeSync(dir, { project: '33333333-3333-4333-8333-333333333333', base: HEAD, files: {} });
+    const other = await run('push', [dir], { project: P }, { openDraft: async () => fakeDraft() }, true);
+    expect(JSON.parse(other.out.join('\n')).error.code).toBe('other_project');
+    fs.writeFileSync(path.join(dir, '.robutler', 'project.json'), '{"kind":"something else"}');
+    const bad = await run('push', [dir], { project: P }, { openDraft: async () => fakeDraft() }, true);
+    expect(JSON.parse(bad.out.join('\n')).error.code).toBe('bad_sync_record');
   });
   it('a dry run sends nothing; @me/<handle> finds your project with one owner lookup, never a paged listing', async () => {
     routes = { 'GET /api/content': ownRow('demo'), 'GET /api/casfs/projects/by-handle/demo': () => ({ status: 200, body: { ok: true, projectId: P, handle: 'demo', owner: 'ada' } }) };
@@ -196,6 +280,103 @@ describe('project push', () => {
     const missing = await run('push', [localFolder({ 'a.txt': 'a' })], { project: '@me/other' }, { openDraft: async () => fakeDraft() });
     expect(missing.code).not.toBe(0);
     expect(missing.all).toContain('None of your projects is named other');
+  });
+});
+
+describe('project pull', () => {
+  it('downloads the head into the folder and records the base, with the project found from the record afterwards', async () => {
+    routes = { 'GET /api/content': ownRow() };
+    const draft = fakeDraft({ 'project.json': '{}', 'cells/a/sch.json': '[1]' });
+    const dir = path.join(localFolder({}), 'fresh');
+    const r = await run('pull', [dir], { project: P }, { openDraft: async () => draft });
+    expect(r.code).toBe(0);
+    expect(fs.readFileSync(path.join(dir, 'cells/a/sch.json'), 'utf8')).toBe('[1]');
+    expect(syncOf(dir)).toEqual({ kind: 'robutler.project-sync/1', project: P, base: HEAD, files: { 'cells/a/sch.json': sha('[1]'), 'project.json': sha('{}') } });
+    expect(draft.messages).toEqual([]);
+    // No --project: the record names it.
+    const again = await run('pull', [dir], {}, { openDraft: async () => draft });
+    expect(again.code).toBe(0);
+    expect(again.all).toContain('in step');
+  });
+  it('merges by file: theirs taken where only they changed, yours kept where only you did; then the push succeeds', async () => {
+    routes = { 'GET /api/content': ownRow() };
+    const BASE = 'c'.repeat(64);
+    const dir = localFolder({ 'a.txt': 'a', 'b.txt': 'b-mine', 'mine-new.txt': 'm', 'theirs-removed.txt': 'r' });
+    writeSync(dir, { project: P, base: BASE, files: { 'a.txt': sha('a-old'), 'b.txt': sha('b'), 'theirs-removed.txt': sha('r'), 'mine-removed.txt': sha('x') } });
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'a-old');
+    const draft = fakeDraft({ 'a.txt': 'a-theirs', 'b.txt': 'b', 'mine-removed.txt': 'x', 'theirs-new.txt': 't' }, HEAD);
+    const refused = await run('push', [dir], {}, { openDraft: async () => draft });
+    expect(refused.code).not.toBe(0);
+    const r = await run('pull', [dir], {}, { openDraft: async () => draft });
+    expect(r.code).toBe(0);
+    expect(fs.readFileSync(path.join(dir, 'a.txt'), 'utf8')).toBe('a-theirs');
+    expect(fs.readFileSync(path.join(dir, 'b.txt'), 'utf8')).toBe('b-mine');
+    expect(fs.readFileSync(path.join(dir, 'theirs-new.txt'), 'utf8')).toBe('t');
+    expect(fs.existsSync(path.join(dir, 'theirs-removed.txt'))).toBe(false);
+    expect(fs.existsSync(path.join(dir, 'mine-removed.txt'))).toBe(false);
+    expect(syncOf(dir).base).toBe(HEAD);
+    const pushed = await run('push', [dir], { message: 'merged' }, { openDraft: async () => draft });
+    expect(pushed.code).toBe(0);
+    expect(Object.fromEntries([...draft.files].map(([k, v]) => [k, v.toString()]))).toEqual({ 'a.txt': 'a-theirs', 'b.txt': 'b-mine', 'mine-new.txt': 'm', 'theirs-new.txt': 't' });
+    expect(draft.messages).toEqual(['merged']);
+  });
+  it('REPORTS a conflict by path and changes nothing; --take settles it by name, never silently', async () => {
+    routes = { 'GET /api/content': ownRow() };
+    const dir = localFolder({ 'both.txt': 'mine', 'calm.txt': 'c' });
+    writeSync(dir, { project: P, base: 'c'.repeat(64), files: { 'both.txt': sha('base'), 'calm.txt': sha('c') } });
+    const draft = fakeDraft({ 'both.txt': 'theirs', 'calm.txt': 'c', 'extra.txt': 'e' }, HEAD);
+    const r = await run('pull', [dir], {}, { openDraft: async () => draft }, true);
+    expect(r.code).not.toBe(0);
+    const e = JSON.parse(r.out.join('\n')).error;
+    expect(e.code).toBe('conflict');
+    expect(e.message).toContain('both.txt');
+    expect(e.fix).toContain('--take');
+    expect(fs.readFileSync(path.join(dir, 'both.txt'), 'utf8')).toBe('mine');
+    expect(fs.existsSync(path.join(dir, 'extra.txt'))).toBe(false);
+    expect(syncOf(dir).base).toBe('c'.repeat(64));
+    const mine = await run('pull', [dir], { take: 'mine' }, { openDraft: async () => draft });
+    expect(mine.code).toBe(0);
+    expect(mine.all).toContain('both.txt');
+    expect(fs.readFileSync(path.join(dir, 'both.txt'), 'utf8')).toBe('mine');
+    expect(fs.readFileSync(path.join(dir, 'extra.txt'), 'utf8')).toBe('e');
+    // Yours was kept, so the next push sends it over theirs: by your word, with the project at the base.
+    expect((await run('push', [dir], {}, { openDraft: async () => draft })).code).toBe(0);
+    expect(draft.files.get('both.txt')?.toString()).toBe('mine');
+    const dir2 = localFolder({ 'both.txt': 'mine' });
+    writeSync(dir2, { project: P, base: 'c'.repeat(64), files: { 'both.txt': sha('base') } });
+    const theirs = await run('pull', [dir2], { take: 'theirs' }, { openDraft: async () => fakeDraft({ 'both.txt': 'theirs' }) });
+    expect(theirs.code).toBe(0);
+    expect(fs.readFileSync(path.join(dir2, 'both.txt'), 'utf8')).toBe('theirs');
+    expect((await run('pull', [dir2], { take: 'both' }, { openDraft: async () => fakeDraft() })).code).toBe(2);
+  });
+  it('a first pull into a folder with files of its own conflicts where they differ, and a dry run changes nothing', async () => {
+    routes = { 'GET /api/content': ownRow() };
+    const dir = localFolder({ 'a.txt': 'mine', 'own.txt': 'o' });
+    const draft = fakeDraft({ 'a.txt': 'theirs' });
+    expect((await run('pull', [dir], { project: P }, { openDraft: async () => draft })).all).toContain('a.txt');
+    const dry = await run('pull', [dir], { project: P, take: 'theirs', dryRun: true }, { openDraft: async () => draft });
+    expect(dry.code).toBe(0);
+    expect(dry.all).toContain('Nothing was changed');
+    expect(fs.readFileSync(path.join(dir, 'a.txt'), 'utf8')).toBe('mine');
+    expect(fs.existsSync(path.join(dir, '.robutler'))).toBe(false);
+  });
+  it('never writes a path a folder cannot safely hold, and refuses bytes that are not the listed file', async () => {
+    routes = { 'GET /api/content': ownRow() };
+    const outside = localFolder({});
+    const dir = path.join(outside, 'in');
+    const draft = fakeDraft({ 'ok.txt': 'ok', '.git/config': 'x', '.robutler/project.json': '{}', 'a/../../escape.txt': 'x' });
+    const r = await run('pull', [dir], { project: P }, { openDraft: async () => draft });
+    expect(r.code).toBe(0);
+    expect(fs.readdirSync(dir).sort()).toEqual(['.robutler', 'ok.txt']);
+    expect(fs.existsSync(path.join(outside, 'escape.txt'))).toBe(false);
+    expect(Object.keys(syncOf(dir).files)).toEqual(['ok.txt']);
+    expect(r.err.join('\n')).toContain('.git/config');
+    const lying = fakeDraft({ 'x.txt': 'listed' });
+    lying.read = async () => new Uint8Array(Buffer.from('other bytes'));
+    const dir3 = path.join(outside, 'lied');
+    const bad = await run('pull', [dir3], { project: P }, { openDraft: async () => lying }, true);
+    expect(JSON.parse(bad.out.join('\n')).error.code).toBe('hash_mismatch');
+    expect(fs.existsSync(path.join(dir3, 'x.txt'))).toBe(false);
   });
 });
 

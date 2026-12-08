@@ -905,18 +905,20 @@ program
   });
 
 /**
- * `robutler project`: publish one of your own projects (src/cli/project-command.ts): create, push, release, visibility,
+ * `robutler project`: publish one of your own projects (src/cli/project-command.ts): create, push, pull, release, visibility,
  * handle, show, and remix someone's published project into a new one of yours (fork). One command with its words, like `files`; the Python CLI declares the same words and answers them by
  * name (python/tests/fixtures/cli/help_groups.json lists `project` in the Robutler section).
  */
 program
   .command('project')
-  .description('Publish your own projects: create, push, release, visibility, handle, show, fork')
-  .argument('<command>', 'create, push, release, visibility, handle, show, fork')
+  .description('Publish your own projects: create, push, pull, release, visibility, handle, show, fork')
+  .argument('<command>', 'create, push, pull, release, visibility, handle, show, fork')
   .argument('[args...]', 'What the command takes: a name, a folder, a level, a handle, or <id|@owner/slug>')
-  .option('--project <ref>', 'push, release, visibility, handle: the project, as an id or @me/<handle>')
+  .option('--project <ref>', 'push, pull, release, visibility, handle: the project, as an id or @me/<handle>')
   .option('--handle <slug>', 'create: also name it @you/<slug>')
-  .option('--dry-run', 'push: say what would change and send nothing')
+  .option('--dry-run', 'push, pull: say what would change and change nothing')
+  .option('--force', 'push: make the project match the folder, whatever changed in it since')
+  .option('--take <side>', "pull: for files changed both here and in the project, mine keeps yours and theirs takes the project's")
   .option('-m, --message <text>', "push: the version's message")
   .option('--note <text>', "release: the release's note")
   .option('--yes', 'visibility: do not ask (needed without a terminal for public and unlisted)')
