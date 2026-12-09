@@ -707,9 +707,10 @@ def lib_transfer(
 def lib_push(
     ctx: typer.Context,
     name: str = typer.Argument(..., help="The library, for example shared"),
-    ref: Optional[str] = typer.Option(None, "--ref", metavar="<tag>", help="The version tag, for example v1.2.0"),
+    ref: Optional[str] = typer.Option(None, "--ref", metavar="<tag>", help="The version tag of the repository, for example v1.2.0"),
+    from_dir: Optional[str] = typer.Option(None, "--from-dir", metavar="<folder>", help="Copy this folder into your draft of the library instead (no repository needed)"),
 ) -> None:
-    """Read a tag of a platform library's repository as a release would, and show what it holds (writes nothing)"""
+    """Read a tag of a library's repository as a release would (writes nothing), or copy a folder's files into your draft of the library"""
     _lib_not_in_python(ctx, "push")
 
 
@@ -717,11 +718,13 @@ def lib_push(
 def lib_release(
     ctx: typer.Context,
     name: str = typer.Argument(..., help="The library, for example shared"),
-    ref: Optional[str] = typer.Option(None, "--ref", metavar="<tag>", help="The version tag, for example v1.2.0"),
-    expect_commit: Optional[str] = typer.Option(None, "--expect-commit", metavar="<sha>", help="The commit `lib push` showed; the release is refused if the tag names another"),
+    ref: Optional[str] = typer.Option(None, "--ref", metavar="<tag>", help="The version tag of the repository, for example v1.2.0"),
+    expect_commit: Optional[str] = typer.Option(None, "--expect-commit", metavar="<sha>", help="The commit `lib push --ref` showed; the release is refused if the tag names another"),
+    version: Optional[str] = typer.Option(None, "--version", metavar="<tag>", help="Release your draft (pushed with --from-dir) as this version, for example v1.2.0"),
+    expect_root: Optional[str] = typer.Option(None, "--expect-root", metavar="<root>", help="The root `lib push --from-dir` showed; the release is refused if the draft gives another"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be released and stop"),
 ) -> None:
-    """Release a tag of a library's repository as the library's next release (its owner, or a platform admin)"""
+    """Release a tag of a library's repository, or your draft of it, as the library's next release (its owner, or a platform admin)"""
     _lib_not_in_python(ctx, "release")
 
 

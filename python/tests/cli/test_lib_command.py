@@ -218,6 +218,8 @@ def test_the_command_takes_the_choices(monkeypatch):
         ["transfer", "my-lib", "@ada"],
         ["push", "shared", "--ref", "v1.0.0"],
         ["release", "shared", "--ref", "v1.0.0", "--expect-commit", "abc", "--dry-run"],
+        ["push", "shared", "--from-dir", "lib"],
+        ["release", "shared", "--version", "v1.0.0", "--expect-root", "abc", "--dry-run"],
     ],
 )
 def test_owner_and_release_commands_name_the_typescript_cli(args):

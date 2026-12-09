@@ -464,7 +464,7 @@ export function walkLocal(dir: string): Map<string, string> {
   return files;
 }
 
-async function walkDraft(draft: DraftHandle, at = '', found = new Map<string, { size?: number; sha256?: string }>()): Promise<Map<string, { size?: number; sha256?: string }>> {
+export async function walkDraft(draft: DraftHandle, at = '', found = new Map<string, { size?: number; sha256?: string }>()): Promise<Map<string, { size?: number; sha256?: string }>> {
   for (const entry of await draft.list(at)) {
     const rel = at ? `${at}/${entry.name}` : entry.name;
     if (entry.type === 'dir') await walkDraft(draft, rel, found);

@@ -991,13 +991,19 @@ libCmd
   });
 
 /** `lib push` and `lib release`: the same run, `lib-release-command.ts`. */
-async function runLibReleaseCommand(command: 'push' | 'release', name: string | undefined, options: { ref?: string; expectCommit?: string; dryRun?: boolean }): Promise<void> {
+async function runLibReleaseCommand(command: 'push' | 'release', name: string | undefined, options: { ref?: string; expectCommit?: string; fromDir?: string; version?: string; expectRoot?: string; dryRun?: boolean }): Promise<void> {
   const [{ runLibRelease }, { getToken }, { jsonEnabled }] = await Promise.all([import('./lib-release-command.js'), import('./credentials.js'), import('./output.js')]);
   const [baseUrl] = resolvePlatformUrl();
   const token = await getToken().catch(() => null);
   const code = await runLibRelease(
-    { command, name, ref: options.ref, expectCommit: options.expectCommit, dryRun: options.dryRun, json: jsonEnabled(program) },
-    { baseUrl, token, out: (line) => process.stdout.write(`${line}\n`), err: (line) => process.stderr.write(`${line}\n`) },
+    { command, name, ref: options.ref, expectCommit: options.expectCommit, fromDir: options.fromDir, version: options.version, expectRoot: options.expectRoot, dryRun: options.dryRun, json: jsonEnabled(program) },
+    {
+      baseUrl, token, cwd: process.cwd(), out: (line) => process.stdout.write(`${line}\n`), err: (line) => process.stderr.write(`${line}\n`),
+      openDraft: async (projectId) => {
+        const [{ CasFs }, { DirChunkCache }] = await Promise.all([import('../casfs/index.js'), import('../casfs/local.js')]);
+        return CasFs.platform({ baseUrl, token, cache: new DirChunkCache() }).open(projectId);
+      },
+    },
   );
   if (code !== 0) process.exit(code);
 }
@@ -1037,19 +1043,22 @@ libCmd
 
 libCmd
   .command('push')
-  .description("Read a tag of a platform library's repository as a release would, and show what it holds (writes nothing)")
+  .description("Read a tag of a library's repository as a release would (writes nothing), or copy a folder's files into your draft of the library")
   .argument('<name>', 'The library, for example shared')
-  .option('--ref <tag>', 'The version tag, for example v1.2.0')
-  .action(async (name: string, options: { ref?: string }) => runLibReleaseCommand('push', name, options));
+  .option('--ref <tag>', 'The version tag of the repository, for example v1.2.0')
+  .option('--from-dir <folder>', 'Copy this folder into your draft of the library instead (no repository needed)')
+  .action(async (name: string, options: { ref?: string; fromDir?: string }) => runLibReleaseCommand('push', name, options));
 
 libCmd
   .command('release')
-  .description("Release a tag of a library's repository as the library's next release (its owner, or a platform admin)")
+  .description("Release a tag of a library's repository, or your draft of it, as the library's next release (its owner, or a platform admin)")
   .argument('<name>', 'The library, for example shared')
-  .option('--ref <tag>', 'The version tag, for example v1.2.0')
-  .option('--expect-commit <sha>', 'The commit `lib push` showed; the release is refused if the tag names another')
+  .option('--ref <tag>', 'The version tag of the repository, for example v1.2.0')
+  .option('--expect-commit <sha>', 'The commit `lib push --ref` showed; the release is refused if the tag names another')
+  .option('--version <tag>', 'Release your draft (pushed with --from-dir) as this version, for example v1.2.0')
+  .option('--expect-root <root>', 'The root `lib push --from-dir` showed; the release is refused if the draft gives another')
   .option('--dry-run', 'Show what would be released and stop')
-  .action(async (name: string, options: { ref?: string; expectCommit?: string; dryRun?: boolean }) => runLibReleaseCommand('release', name, options));
+  .action(async (name: string, options: { ref?: string; expectCommit?: string; version?: string; expectRoot?: string; dryRun?: boolean }) => runLibReleaseCommand('release', name, options));
 
 program
   .command('link')
