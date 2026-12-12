@@ -10,6 +10,7 @@
     "daemon",
     "deploy",
     "apps",
+    "project-sync",
     "agent-login",
     "configuration"
   ]

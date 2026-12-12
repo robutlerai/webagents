@@ -13,7 +13,7 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-import { RemoteHelper, httpApi, parseCasfsUrl, type CasfsGitApi, type GitRunner } from '../../../src/cli/git-remote-casfs.js';
+import { RemoteHelper, httpApi, parseCasfsUrl, parseRemoteUrl, remoteApi, resolveRemoteProject, type CasfsGitApi, type GitRunner } from '../../../src/cli/git-remote-casfs.js';
 
 const PROJECT = '11111111-1111-4111-8111-111111111111';
 const A = 'a'.repeat(40);
@@ -25,6 +25,104 @@ describe('parseCasfsUrl', () => {
     expect(parseCasfsUrl(`casfs://robutler.example/${PROJECT.toUpperCase()}`)).toEqual({ projectId: PROJECT, origin: 'https://robutler.example' });
     expect(parseCasfsUrl(`casfs://127.0.0.1:4100/${PROJECT}`)).toEqual({ projectId: PROJECT, origin: 'http://127.0.0.1:4100' });
     for (const bad of ['casfs://not-a-uuid', `https://x/${PROJECT}`, `casfs://a/b/${PROJECT}`, `casfs://user@host/${PROJECT}`]) expect(() => parseCasfsUrl(bad)).toThrow();
+  });
+});
+
+describe('parseRemoteUrl: casfs:// and robutler://, by id, @owner/handle or name, with or without a host', () => {
+  it('takes every form under both schemes', () => {
+    for (const scheme of ['casfs', 'robutler']) {
+      expect(parseRemoteUrl(`${scheme}://${PROJECT.toUpperCase()}`)).toEqual({ project: PROJECT, origin: null });
+      expect(parseRemoteUrl(`${scheme}://@ada/aid-drone`)).toEqual({ project: '@ada/aid-drone', origin: null });
+      expect(parseRemoteUrl(`${scheme}://@me/aid-drone/`)).toEqual({ project: '@me/aid-drone', origin: null });
+      expect(parseRemoteUrl(`${scheme}://aid-drone`)).toEqual({ project: 'aid-drone', origin: null });
+      expect(parseRemoteUrl(`${scheme}://Aid%20drone`)).toEqual({ project: 'Aid drone', origin: null });
+      expect(parseRemoteUrl(`${scheme}://robutler.example/${PROJECT}`)).toEqual({ project: PROJECT, origin: 'https://robutler.example' });
+      expect(parseRemoteUrl(`${scheme}://robutler.example/@ada/aid-drone`)).toEqual({ project: '@ada/aid-drone', origin: 'https://robutler.example' });
+      expect(parseRemoteUrl(`${scheme}://127.0.0.1:4100/aid-drone`)).toEqual({ project: 'aid-drone', origin: 'http://127.0.0.1:4100' });
+      expect(parseRemoteUrl(`${scheme}://localhost:4100/Aid%20drone`)).toEqual({ project: 'Aid drone', origin: 'http://localhost:4100' });
+    }
+  });
+
+  it('refuses a bad host by name, and anything that is not a project', () => {
+    for (const bad of [`casfs://user@host/${PROJECT}`, 'robutler://bad_host/aid-drone', 'robutler://host:99999/aid-drone', 'robutler://-host/aid-drone', 'robutler://host:port/aid-drone']) {
+      expect(() => parseRemoteUrl(bad), bad).toThrow(/not a portal host/);
+    }
+    for (const bad of [`https://x/${PROJECT}`, 'robutler://', `casfs://a/b/${PROJECT}`, 'robutler://@ada', 'robutler://@ada/Not_A_Handle', 'robutler://host/@ada/x/y', 'robutler://%E0%A4%A']) {
+      expect(() => parseRemoteUrl(bad), bad).toThrow(/not a project remote/);
+    }
+  });
+});
+
+describe('a remote named by a name', () => {
+  const Q = '22222222-2222-4222-8222-222222222222';
+  // The portal's three answers a name needs: who you are, your project rows, your project by handle, a published one.
+  function portal(rows: Array<{ id: string; displayName: string; slug?: string }>, published: Record<string, string> = {}) {
+    const asked: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      asked.push(`${init?.method ?? 'GET'} ${url.pathname}`);
+      const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+      if (url.hostname !== 'robutler.example') throw new TypeError('fetch failed');
+      if (url.pathname === '/api/users/me') return json(200, { user: { username: 'ada' } });
+      if (url.pathname === '/api/content') {
+        const id = url.searchParams.get('id');
+        return json(200, { items: rows.filter((r) => !id || r.id === id).map((r) => ({ id: r.id, displayName: r.displayName, metadata: r.slug ? { projectSlug: r.slug } : {} })) });
+      }
+      const handle = /^\/api\/casfs\/projects\/by-handle\/(.+)$/.exec(url.pathname);
+      if (handle) {
+        const hit = rows.find((r) => r.slug === handle[1]);
+        return hit ? json(200, { projectId: hit.id }) : json(404, {});
+      }
+      const pub = /^\/api\/casfs\/published\/(@.+)$/.exec(url.pathname);
+      if (pub) return published[decodeURIComponent(pub[1])] ? json(200, { projectId: published[decodeURIComponent(pub[1])] }) : json(404, {});
+      const refs = /^\/api\/casfs\/projects\/([0-9a-f-]{36})\/git\/refs$/.exec(url.pathname);
+      if (refs) return json(200, { head: 'refs/heads/main', refs: [{ name: 'refs/heads/main', oid: A, casfsRef: 'main', kind: 'branch' }] });
+      return json(404, {});
+    }) as typeof fetch;
+    return { asked, opts: { baseUrl: 'https://robutler.example', token: 'tok', fetchImpl } };
+  }
+
+  it('resolves every form to the id: an id with no request, @me, @<you>, @owner (published), a handle and a display name', async () => {
+    const p = portal([{ id: PROJECT, displayName: 'Aid drone', slug: 'aid-drone' }], { '@bob/rover': Q });
+    expect(await resolveRemoteProject(parseRemoteUrl(`robutler://${PROJECT}`), p.opts)).toBe(PROJECT);
+    expect(p.asked).toEqual([]);
+    for (const url of ['robutler://@me/aid-drone', 'casfs://@ada/aid-drone', 'robutler://aid-drone', 'casfs://Aid%20drone', 'robutler://robutler.example/aid-drone']) {
+      expect(await resolveRemoteProject(parseRemoteUrl(url), p.opts), url).toBe(PROJECT);
+    }
+    expect(await resolveRemoteProject(parseRemoteUrl('robutler://@bob/rover'), p.opts)).toBe(Q);
+  });
+
+  it('REFUSES an ambiguous name with the candidates listed, an unknown name, and a host that does not answer', async () => {
+    const p = portal([{ id: PROJECT, displayName: 'Demo', slug: 'demo-one' }, { id: Q, displayName: 'Demo' }]);
+    const ambiguous = await resolveRemoteProject(parseRemoteUrl('robutler://Demo'), p.opts).catch((e: Error) => e.message);
+    expect(ambiguous).toContain('2 of your projects are named Demo');
+    expect(ambiguous).toContain(`@ada/demo-one (${PROJECT})`);
+    expect(ambiguous).toContain(`"Demo" (${Q})`);
+    await expect(resolveRemoteProject(parseRemoteUrl('robutler://nothing-like-it'), p.opts)).rejects.toThrow(/None of your projects is named nothing-like-it/);
+    await expect(resolveRemoteProject(parseRemoteUrl('robutler://@bob/unpublished'), p.opts)).rejects.toThrow(/Nothing is published as @bob\/unpublished/);
+    await expect(resolveRemoteProject(parseRemoteUrl('robutler://@me/aid-drone'), { ...p.opts, token: null })).rejects.toThrow(/not signed in/);
+    await expect(resolveRemoteProject(parseRemoteUrl('robutler://elsewhere.example/aid-drone'), { ...p.opts, baseUrl: 'https://elsewhere.example' })).rejects.toThrow(/Could not reach elsewhere\.example/);
+  });
+
+  it('resolves ONCE, at the first list, and says which id it used', async () => {
+    const p = portal([{ id: PROJECT, displayName: 'Aid drone', slug: 'aid-drone' }]);
+    const notes: string[] = [];
+    const api = remoteApi(parseRemoteUrl('robutler://@me/aid-drone'), p.opts, (t) => notes.push(t));
+    expect(p.asked).toEqual([]);
+    const out: string[] = [];
+    const h = new RemoteHelper('origin', api, recorder(), { out: (t) => out.push(t), note: (t) => notes.push(t) });
+    await h.line('capabilities');
+    expect(p.asked).toEqual([]);
+    await h.line('list');
+    await h.line('list');
+    expect(out.join('')).toContain(`${A} refs/heads/main`);
+    expect(notes).toEqual([`robutler: @me/aid-drone is project ${PROJECT}`]);
+    expect(p.asked.filter((a) => a.includes('by-handle'))).toHaveLength(1);
+    expect(p.asked.filter((a) => a.endsWith('/git/refs'))).toHaveLength(2);
+    // A remote named by id says nothing and asks nothing but the refs.
+    const quiet: string[] = [];
+    await remoteApi(parseRemoteUrl(`casfs://${PROJECT}`), p.opts, (t) => quiet.push(t)).refs();
+    expect(quiet).toEqual([]);
   });
 });
 
@@ -168,6 +266,9 @@ describe.skipIf(!HAVE_GIT)('git clone and push through the helper', () => {
     mkdirSync(join(dir, 'bin'));
     writeFileSync(join(dir, 'bin', 'git-remote-casfs'), `#!/bin/sh\nexec "${TSX}" "${join(ROOT, 'src/cli/git-remote-casfs.ts')}" "$@"\n`);
     chmodSync(join(dir, 'bin', 'git-remote-casfs'), 0o755);
+    // The same program under the second scheme's name: git finds a helper by `git-remote-<scheme>`.
+    writeFileSync(join(dir, 'bin', 'git-remote-robutler'), `#!/bin/sh\nexec "${TSX}" "${join(ROOT, 'src/cli/git-remote-casfs.ts')}" "$@"\n`);
+    chmodSync(join(dir, 'bin', 'git-remote-robutler'), 0o755);
     execFileSync('git', ['init', '-q', '--bare', bare()]);
     const seed = join(dir, 'seed');
     execFileSync('git', ['init', '-q', '-b', 'main', seed]);
@@ -185,6 +286,10 @@ describe.skipIf(!HAVE_GIT)('git clone and push through the helper', () => {
       const body = Buffer.concat(chunks);
       const path = (req.url ?? '').replace(`/api/casfs/projects/${PROJECT}/git`, '');
       if (req.headers.authorization !== 'Bearer test-token') return void res.writeHead(401).end('{}');
+      // What a remote named by a name asks first: the project carrying the handle, then its row.
+      const answer = (body: unknown) => void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+      if (path === '/api/casfs/projects/by-handle/hello') return answer({ projectId: PROJECT });
+      if (path.startsWith('/api/content?')) return answer({ items: [{ id: PROJECT, displayName: 'Hello', metadata: { projectSlug: 'hello' } }] });
       const sg = (args: string[], input?: Buffer) => spawnSync('git', args, { cwd: bare(), input });
       if (path === '/refs') {
         const out = sg(['for-each-ref', '--format=%(objectname) %(refname)']).stdout.toString().trim();
@@ -240,5 +345,20 @@ describe.skipIf(!HAVE_GIT)('git clone and push through the helper', () => {
     const f = await gitAsync(client, 'fetch', 'origin');
     expect(f.status, f.stderr).toBe(0);
     expect(git(client, 'rev-parse', 'refs/remotes/origin/people/me').trim()).toBe(head);
+  }, 180_000);
+
+  it('clones robutler://<host>/@me/<handle> and casfs://<host>/<name>, saying which project the name is', async () => {
+    const byHandle = join(dir, 'by-handle');
+    const a = await gitAsync(dir, 'clone', '-q', `robutler://127.0.0.1:${port}/@me/hello`, byHandle);
+    expect(a.status, a.stderr).toBe(0);
+    expect(a.stderr).toContain(`robutler: @me/hello is project ${PROJECT}`);
+    expect(readFileSync(join(byHandle, 'readme.md'), 'utf8')).toBe('# hello\n');
+    expect(git(byHandle, 'remote', 'get-url', 'origin').trim()).toBe(`robutler://127.0.0.1:${port}/@me/hello`);
+    const f = await gitAsync(byHandle, 'fetch', 'origin');
+    expect(f.status, f.stderr).toBe(0);
+    const byName = join(dir, 'by-name');
+    const b = await gitAsync(dir, 'clone', '-q', `casfs://127.0.0.1:${port}/Hello`, byName);
+    expect(b.status, b.stderr).toBe(0);
+    expect(b.stderr).toContain(`robutler: Hello is project ${PROJECT}`);
   }, 180_000);
 });

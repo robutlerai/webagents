@@ -906,19 +906,22 @@ program
 
 /**
  * `robutler project`: publish one of your own projects (src/cli/project-command.ts): create, push, pull, release, visibility,
- * handle, show, and remix someone's published project into a new one of yours (fork). One command with its words, like `files`; the Python CLI declares the same words and answers them by
+ * handle, show, and remix someone's published project into a new one of yours (fork). A folder stays in step with a
+ * project through clone, link, sync and undo (src/cli/project-sync.ts). One command with its words, like `files`; the Python CLI declares the same words and answers them by
  * name (python/tests/fixtures/cli/help_groups.json lists `project` in the Robutler section).
  */
 program
   .command('project')
-  .description('Publish your own projects: create, push, pull, release, visibility, handle, show, fork')
-  .argument('<command>', 'create, push, pull, release, visibility, handle, show, fork')
-  .argument('[args...]', 'What the command takes: a name, a folder, a level, a handle, or <id|@owner/slug>')
-  .option('--project <ref>', 'push, pull, release, visibility, handle: the project, as an id or @me/<handle>')
+  .description('Publish your own projects: create, push, pull, release, visibility, handle, show, fork, clone, link, sync, undo')
+  .argument('<command>', 'create, push, pull, release, visibility, handle, show, fork, clone, link, sync, undo')
+  .argument('[args...]', 'What the command takes: a name, a folder, a level, a handle, a count, or a project')
+  .option('--project <ref>', 'The project: an id, @me/<handle>, @owner/<handle>, or the exact name of one of your own projects')
   .option('--handle <slug>', 'create: also name it @you/<slug>')
-  .option('--dry-run', 'push, pull: say what would change and change nothing')
+  .option('--dry-run', 'push, pull, link: say what would change and change nothing')
   .option('--force', 'push: make the project match the folder, whatever changed in it since')
-  .option('--take <side>', "pull: for files changed both here and in the project, mine keeps yours and theirs takes the project's")
+  .option('--take <side>', "pull, sync: for files changed both here and in the project, mine keeps yours and theirs takes the project's")
+  .option('--watch', 'sync: stay running; each quiet moment after your saves becomes one version')
+  .option('--gitignore', 'clone, link, sync, push, pull: leave out what .gitignore names, as well as .robutlerignore')
   .option('-m, --message <text>', "push: the version's message")
   .option('--note <text>', "release: the release's note")
   .option('--yes', 'visibility: do not ask (needed without a terminal for public and unlisted)')
@@ -932,6 +935,17 @@ program
     ]);
     const [baseUrl] = resolvePlatformUrl();
     const token = await getToken().catch(() => null);
+    // `sync --watch` runs until it is told to stop (Ctrl-C, or SIGTERM from a supervisor): the first signal lets the
+    // round under way finish and the loop say what was not sent; a second one ends the process at once.
+    const stop = new AbortController();
+    const onStop = (): void => {
+      if (stop.signal.aborted) process.exit(130);
+      stop.abort();
+    };
+    if (sub === 'sync' && options.watch) {
+      process.on('SIGINT', onStop);
+      process.on('SIGTERM', onStop);
+    }
     const code = await runProject(
       { command: sub, args: args ?? [], options, json: jsonEnabled(program) },
       {
@@ -939,6 +953,7 @@ program
         env: process.env,
         baseUrl,
         token,
+        sync: { signal: stop.signal },
         out: (line) => process.stdout.write(`${line}\n`),
         err: (line) => process.stderr.write(`${line}\n`),
         isTTY: Boolean(process.stdin.isTTY && process.stdout.isTTY),

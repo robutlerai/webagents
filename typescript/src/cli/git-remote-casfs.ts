@@ -2,12 +2,18 @@
 /**
  * git-remote-casfs: a git remote helper for Robutler CASFS projects.
  *
- *   git clone casfs://<project-id>
- *   git clone casfs://<host>/<project-id>
+ *   git clone casfs://<project>
+ *   git clone casfs://<host>/<project>
+ *   git clone robutler://<project>            the same remote under a second scheme (installed as git-remote-robutler)
  *   git fetch / git pull / git push
  *
- * Git runs this program when a remote URL starts with `casfs://` and talks to it over stdin and stdout with the
- * remote helper protocol (see `gitremote-helpers(7)`). The helper speaks to the portal's project API with the same
+ * `<project>` is a project id, `@owner/<handle>` (`@me/<handle>` for your own), or the exact name of one of your own
+ * projects. A name is turned into an id ONCE, when git first asks for the refs, and the helper says on stderr which id
+ * it used; a name that fits several of your projects is refused with the candidates listed (project-ref.ts).
+ *
+ * Git runs this program when a remote URL starts with `casfs://` or `robutler://` (git finds a helper by the scheme:
+ * `git-remote-casfs`, `git-remote-robutler`) and talks to it over stdin and stdout with the remote helper protocol
+ * (see `gitremote-helpers(7)`). The helper speaks to the portal's project API with the same
  * login and portal address as every other `webagents` command (`webagents login`, `WEBAGENTS_TOKEN`,
  * `ROBUTLER_API_URL`, `platform.url`). An agent that holds a CASFS grant for the project passes it in `CASFS_GRANT`.
  *
@@ -42,13 +48,86 @@ export interface CasfsRemote {
   origin: string | null;
 }
 
-/** `casfs://<project-id>` or `casfs://<host>[:port]/<project-id>`. */
-export function parseCasfsUrl(url: string): CasfsRemote {
-  const m = /^casfs:\/\/(?:([A-Za-z0-9.-]+(?::\d{1,5})?)\/)?([0-9a-fA-F-]{36})\/?$/.exec(url.trim());
-  if (!m || !UUID.test(m[2])) throw new Error(`not a CASFS remote: ${url} (expected casfs://<project-id> or casfs://<host>/<project-id>)`);
-  const host = m[1] ?? null;
+export interface ProjectRemote {
+  /** The project as the URL names it: an id (lower case), `@owner/<handle>`, or a bare name of one of your own projects. */
+  project: string;
+  /** An explicit portal origin from the URL, or null for the configured one. */
+  origin: string | null;
+}
+
+const HOST = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d{1,5})?$/;
+const HANDLE_REF = /^@[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/[a-z0-9][a-z0-9-]{0,63}$/;
+const BARE_NAME = /^[^\u0000-\u001f/\\@][^\u0000-\u001f/\\]{0,119}$/;
+
+/**
+ * `casfs://` or `robutler://`, then `<project>` or `<host>[:port]/<project>`, where `<project>` is an id,
+ * `@owner/<handle>` or a bare name (percent-encoded when it holds a space). What stands before the first `/` is a
+ * host unless it starts with `@`; a host that is not a plain host name is refused, never read as part of a name.
+ */
+export function parseRemoteUrl(url: string): ProjectRemote {
+  const forms = 'expected casfs://<project> or casfs://<host>/<project> (robutler:// is the same), where <project> is an id, @owner/<handle> or the name of one of your own projects';
+  const m = /^(?:casfs|robutler):\/\/(.+?)\/?$/.exec(url.trim());
+  if (!m) throw new Error(`not a project remote: ${url} (${forms})`);
+  let rest = m[1];
+  let host: string | null = null;
+  if (!rest.startsWith('@') && rest.includes('/')) {
+    host = rest.slice(0, rest.indexOf('/'));
+    rest = rest.slice(rest.indexOf('/') + 1);
+    const port = Number(host.split(':')[1] ?? '0');
+    if (!HOST.test(host) || port > 65535) throw new Error(`not a portal host: ${host} in ${url} (${forms})`);
+  }
+  let project: string;
+  try {
+    project = decodeURIComponent(rest);
+  } catch {
+    throw new Error(`not a project remote: ${url} (${forms})`);
+  }
+  if (UUID.test(project)) project = project.toLowerCase();
+  else if (!HANDLE_REF.test(project) && !BARE_NAME.test(project)) throw new Error(`not a project remote: ${url} (${forms})`);
   const loopback = host !== null && /^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host);
-  return { projectId: m[2].toLowerCase(), origin: host ? `${loopback ? 'http' : 'https'}://${host}` : null };
+  return { project, origin: host ? `${loopback ? 'http' : 'https'}://${host}` : null };
+}
+
+/** A remote that names its project by id: `casfs://<project-id>` or `casfs://<host>[:port]/<project-id>`. */
+export function parseCasfsUrl(url: string): CasfsRemote {
+  const remote = parseRemoteUrl(url);
+  if (!UUID.test(remote.project)) throw new Error(`not a CASFS remote by id: ${url} (expected casfs://<project-id> or casfs://<host>/<project-id>)`);
+  return { projectId: remote.project, origin: remote.origin };
+}
+
+/**
+ * The id of the project a remote names. An id costs no request. A name is asked of the portal the same way
+ * `robutler project` asks: `@owner/<handle>` through your own handles or the published resolver, a bare name among
+ * your own projects, and never a guess between two.
+ */
+export async function resolveRemoteProject(remote: ProjectRemote, opts: { baseUrl: string; token: string | null; fetchImpl?: typeof fetch }): Promise<string> {
+  if (UUID.test(remote.project)) return remote.project;
+  const [{ AppApi, AppCliError }, { resolveProjectRef }] = await Promise.all([import('./app-api.js'), import('./project-ref.js')]);
+  try {
+    return (await resolveProjectRef(new AppApi({ baseUrl: opts.baseUrl, token: opts.token, fetch: opts.fetchImpl }), remote.project, { others: true, names: true })).id;
+  } catch (error) {
+    if (error instanceof AppCliError) throw new Error(`${error.message}${error.fix && error.code !== 'usage' ? ` ${error.fix}` : ''}`);
+    throw error;
+  }
+}
+
+/**
+ * The git routes of the project a remote names, found on first use. The name is resolved once for the whole
+ * conversation with git (which always starts with `list`), and `note` hears which id it became.
+ */
+export function remoteApi(remote: ProjectRemote, opts: { baseUrl: string; token: string | null; grant?: string | null; fetchImpl?: typeof fetch }, note: (text: string) => void): CasfsGitApi {
+  let api: Promise<CasfsGitApi> | null = null;
+  const open = (): Promise<CasfsGitApi> =>
+    (api ??= (async () => {
+      const projectId = await resolveRemoteProject(remote, opts);
+      if (projectId !== remote.project) note(`robutler: ${remote.project} is project ${projectId}`);
+      return httpApi({ baseUrl: opts.baseUrl, projectId, token: opts.token, grant: opts.grant, fetchImpl: opts.fetchImpl });
+    })());
+  return {
+    refs: async () => (await open()).refs(),
+    fetch: async (ref, want, haves) => (await open()).fetch(ref, want, haves),
+    push: async (ref, newOid, pack) => (await open()).push(ref, newOid, pack),
+  };
 }
 
 // ── The server ──────────────────────────────────────────────────────────────
@@ -358,17 +437,18 @@ export async function serve(helper: RemoteHelper, input: NodeJS.ReadableStream =
 async function main(argv: string[]): Promise<number> {
   const [remoteName, url] = [argv[2], argv[3] ?? argv[2]];
   if (!url) {
-    process.stderr.write('usage: git-remote-casfs <remote> <casfs://project-id>\n(git runs this for you: git clone casfs://<project-id>)\n');
+    process.stderr.write('usage: git-remote-casfs <remote> <casfs://project>\n(git runs this for you: git clone casfs://<project> or robutler://<project>)\n');
     return 2;
   }
-  const remote = parseCasfsUrl(url);
+  const remote = parseRemoteUrl(url);
   const [{ resolvePlatformUrl }, { getToken }] = await Promise.all([import('./config-store.js'), import('./credentials.js')]);
   const baseUrl = remote.origin ?? resolvePlatformUrl()[0];
   const token = await getToken().catch(() => null);
-  const api = httpApi({ baseUrl, projectId: remote.projectId, token, grant: process.env.CASFS_GRANT ?? null });
+  const note = (t: string): void => void process.stderr.write(t + '\n');
+  const api = remoteApi(remote, { baseUrl, token, grant: process.env.CASFS_GRANT ?? null }, note);
   const helper = new RemoteHelper(remoteName && !remoteName.includes('://') ? remoteName : 'origin', api, processGit(), {
     out: (t) => process.stdout.write(t),
-    note: (t) => process.stderr.write(t + '\n'),
+    note,
   });
   await serve(helper);
   return 0;

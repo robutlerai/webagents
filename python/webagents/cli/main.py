@@ -584,26 +584,29 @@ def files(
 
 
 # `project` (2026-12-01; `fork` 2026-12-02; `pull` 2026-12-08): publishing your own projects (create, push, pull, release,
-# visibility, handle, show) and remixing a published one (fork) live in the
+# visibility, handle, show), remixing a published one (fork) and keeping a folder in step with one (clone, link, sync,
+# undo) live in the
 # TypeScript CLI (npm package webagents). Declared here with its exact words, so the two CLIs still take the same commands
 # (tests/cli/test_cli_parity.py), and answered by name, like `lib create|link|transfer|push|release`: a refusal that says
 # where the command is, never a silent no-op.
 @app.command("project", cls=CommanderCommand)
 def project(
     ctx: typer.Context,
-    command: str = typer.Argument(..., help="create, push, pull, release, visibility, handle, show, fork"),
-    args: Optional[List[str]] = typer.Argument(None, help="What the command takes: a name, a folder, a level, a handle, or <id|@owner/slug>"),
-    project_ref: Optional[str] = typer.Option(None, "--project", metavar="<ref>", help="push, pull, release, visibility, handle: the project, as an id or @me/<handle>"),
+    command: str = typer.Argument(..., help="create, push, pull, release, visibility, handle, show, fork, clone, link, sync, undo"),
+    args: Optional[List[str]] = typer.Argument(None, help="What the command takes: a name, a folder, a level, a handle, a count, or a project"),
+    project_ref: Optional[str] = typer.Option(None, "--project", metavar="<ref>", help="The project: an id, @me/<handle>, @owner/<handle>, or the exact name of one of your own projects"),
     handle: Optional[str] = typer.Option(None, "--handle", metavar="<slug>", help="create: also name it @you/<slug>"),
-    dry_run: bool = typer.Option(False, "--dry-run", help="push, pull: say what would change and change nothing"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="push, pull, link: say what would change and change nothing"),
     force: bool = typer.Option(False, "--force", help="push: make the project match the folder, whatever changed in it since"),
-    take: Optional[str] = typer.Option(None, "--take", metavar="<side>", help="pull: for files changed both here and in the project, mine keeps yours and theirs takes the project's"),
+    take: Optional[str] = typer.Option(None, "--take", metavar="<side>", help="pull, sync: for files changed both here and in the project, mine keeps yours and theirs takes the project's"),
+    watch: bool = typer.Option(False, "--watch", help="sync: stay running; each quiet moment after your saves becomes one version"),
+    gitignore: bool = typer.Option(False, "--gitignore", help="clone, link, sync, push, pull: leave out what .gitignore names, as well as .robutlerignore"),
     message: Optional[str] = typer.Option(None, "-m", "--message", metavar="<text>", help="push: the version's message"),
     note: Optional[str] = typer.Option(None, "--note", metavar="<text>", help="release: the release's note"),
     yes: bool = typer.Option(False, "--yes", help="visibility: do not ask (needed without a terminal for public and unlisted)"),
     name: Optional[str] = typer.Option(None, "--name", metavar="<name>", help="fork: the name of your new project"),
 ) -> None:
-    """Publish your own projects: create, push, pull, release, visibility, handle, show, fork"""
+    """Publish your own projects: create, push, pull, release, visibility, handle, show, fork, clone, link, sync, undo"""
     from .output import fail
 
     message_text = f"`project {command}` is in the TypeScript CLI (npm package webagents)"

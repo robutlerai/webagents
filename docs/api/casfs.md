@@ -155,14 +155,19 @@ Sharing is narrowed from the command line and widened only in Robutler. `unshare
 
 ## Git
 
-The package installs `git-remote-casfs`, a git remote helper, so ordinary git works on a project with your own login:
+The package installs a git remote helper under two names, `git-remote-casfs` and `git-remote-robutler`, so ordinary git works on a project with your own login. `casfs://` and `robutler://` are the same remote:
 
 ```bash
-git clone casfs://<project-id>                 # the portal you are signed in to
-git clone casfs://<host>/<project-id>          # another portal
+git clone robutler://<project-id>              # the portal you are signed in to
+git clone robutler://@me/aid-drone             # by handle; @owner/<handle> for someone else's published project
+git clone robutler://aid-drone                 # by the exact name or handle of one of your own projects
+git clone robutler://<host>/<project>          # another portal; <project> in any of the forms above
+git clone casfs://<project-id>                 # the same, under the other scheme
 git pull
 git push origin HEAD:my-change
 ```
+
+A name is turned into an id once, when git first asks for the branches, and the helper prints which id it used. A name that fits more than one of your projects is refused with the candidates listed; write a name that holds a space with `%20`.
 
 The helper uses the same sign-in and portal address as `webagents login` (`WEBAGENTS_TOKEN` and `ROBUTLER_API_URL` work too). An agent that holds a grant for the project sets `CASFS_GRANT`.
 

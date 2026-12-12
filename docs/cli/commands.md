@@ -90,7 +90,7 @@ webagents publish --yes             # create without asking
 webagents budget <token_id>         # the budget tree of a run's payment token
 webagents files ls <project>[:<path>]   # your files: also get, put, rm, mv, cp, mkdir, log, diff, restore, share, trash, search (see Project Files); `cas` is its older name and still works
 webagents files mount <project> --pdk sky130A   # mount a published PDK at pdk/sky130A@<version>
-git clone casfs://<project>         # a project as a git repository (git-remote-casfs); pushes land on your own branch
+git clone robutler://<project>      # a project as a git repository (casfs:// is the same); pushes land on your own branch
 robutler app <command>              # your apps: create, link, push, status, release, hooks, secrets, logs, token (see Apps)
 robutler agent login <@agent|id>    # sign this device in as one of your agents; also logout, devices (see Sign a device in)
 webagents lib add littlejsengine@1.31.0   # add an npm package (exact version) as a library apps can pin
@@ -140,9 +140,13 @@ robutler project visibility public --project @me/aid-drone        # or unlisted 
 robutler project handle aid-drone --project <id>                  # name an existing project
 robutler project show @someone/aid-drone                          # owner, handle, release; no sign-in needed
 robutler project fork @someone/aid-drone --name "My drone"        # a new project of yours from its newest release
+robutler project clone @me/aid-drone                              # a new folder holding the project (see Sync a folder with a project)
+robutler project link ./tree --project @me/aid-drone              # tie an existing folder to an existing project
+robutler project sync --watch                                     # keep the folder and the project in step; also sync --take mine|theirs
+robutler project undo                                             # take back the last version sync made
 ```
 
-A published project is a project you created, released at least once, and readable by anyone (`public`) or by anyone who has its id or name (`unlisted`). Readers get its releases, which stay as they were while you keep pushing new versions, and its current version; `@owner/<handle>` always names the newest release, and an app can open a project by that name. `push` is the same upload as `robutler app push` without anything app-specific: every file of the folder except `.git`, `.robutler`, `node_modules` and `.DS_Store`, at most 5000 files and 256 MB, no symbolic links; files that are no longer in the folder are removed from the new version. `--project` takes an id, or `@me/<handle>` for one of your own projects (`ROBUTLER_PROJECT_ID` works too).
+A published project is a project you created, released at least once, and readable by anyone (`public`) or by anyone who has its id or name (`unlisted`). Readers get its releases, which stay as they were while you keep pushing new versions, and its current version; `@owner/<handle>` always names the newest release, and an app can open a project by that name. `push` is the same upload as `robutler app push` without anything app-specific: every file of the folder except `.git`, `.robutler`, `node_modules` and `.DS_Store`, at most 5000 files and 256 MB, no symbolic links; files that are no longer in the folder are removed from the new version. `--project` takes an id, `@me/<handle>` for one of your own projects, or the exact name of one of them (`ROBUTLER_PROJECT_ID` works too). `.robutlerignore` names more files to leave out, and `--gitignore` leaves out what `.gitignore` names; see [Sync a folder with a project](project-sync.md).
 
 `release`, `visibility` and `handle` are for the person who created the project, signed in with `robutler login`; an API key, an agent's key and an agent account are refused. `visibility public` and `visibility unlisted` print the project's name and how many files it holds, then ask; without a terminal they need `--yes`. A project inside a folder that other people can see or reach cannot be made public or unlisted: move it out first. `private` closes every public or unlisted link to the project; if a folder it sits in is itself public, the project can still be read through that folder, and `visibility` says so. A handle is unique among your own projects (`handle_taken` otherwise).
 
